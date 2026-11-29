@@ -972,6 +972,48 @@ async def _flash_off(topic: str, seconds: int):
     await mqtt_publish(topic, "OFF", retain=True)
 
 
+DOOR_KEYWORDS = ("лифт", "двор", "подъезд", "лестница", "вход", "улица")
+
+
+async def _door_camera_preview(door: str) -> bytes:
+    """Живой JPEG-кадр с камеры, соответствующей двери события."""
+    if not cameras:
+        return b""
+    dl = (door or "").lower()
+
+    best = None
+    # 1) совпадение ключевого слова из door с названием камеры
+    for _cid, cam in cameras.items():
+        title = (cam.get("title") or "").lower()
+        if any(kw in dl and kw in title for kw in DOOR_KEYWORDS):
+            best = cam
+            break
+    # 2) первая камера подъезда
+    if best is None:
+        for _cid, cam in cameras.items():
+            if "подъезд" in (cam.get("title") or "").lower():
+                best = cam
+                break
+    # 3) первая доступная камера
+    if best is None:
+        for _cid, cam in cameras.items():
+            best = cam
+            break
+    if best is None:
+        return b""
+    prev = best.get("preview_url") or ""
+    if not prev:
+        return b""
+    try:
+        s = await http_sess()
+        async with s.get(prev, timeout=aiohttp.ClientTimeout(total=15)) as r:
+            if r.status == 200:
+                return await r.read()
+    except Exception as e:
+        log.warning("door camera preview failed (%s): %s", prev, e)
+    return b""
+
+
 async def finalize_event(ev, code, person, is_known, is_dup, face_id, key, phone, preview_url, dx):
     obj_id = str(ev.get("objectId") or "")
     door = ev.get("mechanizmaDescription") or obj_id
@@ -1002,6 +1044,10 @@ async def finalize_event(ev, code, person, is_known, is_dup, face_id, key, phone
             except Exception as e:
                 log.warning("local face read %s error: %s", face_id, e)
 
+    # последний шанс: живой кадр с подходящей камеры двери
+    if not preview_bytes:
+        preview_bytes = await _door_camera_preview(door)
+
     event_data = {
         "uuid": str(ev.get("uuid") or ""),
         "event_code": code,
@@ -1016,6 +1062,7 @@ async def finalize_event(ev, code, person, is_known, is_dup, face_id, key, phone
         "phone": phone,
         "face_id": face_id,
         "face_preview": f"/face_img/{face_id}" if face_id else "",
+        "has_frame": bool(preview_bytes),
         "date": date_str,
         "iso_date": iso,
         "preview_url": preview_url,
@@ -1080,9 +1127,11 @@ async def process_events(all_events, new_events):
             face_id = _best_face_id(ev, all_events)
 
         # дедупликация одного прохода (двор 1063 -> подъезд 1059 -> лифт 1061)
+        # применяется ТОЛЬКО к автоматическим проходам по лицу/ключу (3, 5),
+        # чтобы ручные открытия (4, 6) и звонки (1, 2) всегда уведомляли
         is_dup = False
         now_ts = time.time()
-        if is_known:
+        if is_known and code in ("3", "5"):
             prev = last_seen.get(person)
             if prev and (now_ts - prev.get("ts", 0)) <= DEDUP_WINDOW:
                 is_dup = True
@@ -1225,7 +1274,7 @@ async def publish_discovery(client, flat: str):
         "identifiers": [uid],
         "name": "Домофон LanTa",
         "manufacturer": "LanTa (SmartYard)",
-        "model": "Domophone Proxy v2.1.1",
+        "model": "Domophone Proxy v2.1.2",
     }
 
     def sw(name, entity, icon):
@@ -1265,6 +1314,7 @@ async def publish_discovery(client, flat: str):
             "state_topic": f"{root}/sensor/last_event/state",
             "json_attributes_topic": f"{root}/sensor/last_event/attributes",
             "icon": "mdi:doorbell",
+            "force_update": True,
         },
         f"homeassistant/binary_sensor/{uid}/door_code/config": bin_("Открытие по коду", "door_code", "opening", "mdi:door-open"),
         f"homeassistant/binary_sensor/{uid}/call/config": bin_("Звонок в домофон", "call", "sound", "mdi:phone-ring"),
@@ -1330,7 +1380,7 @@ async def mqtt_receiver(client):
 
 async def discovery_repeater(client):
     while True:
-        await asyncio.sleep(60)
+        await asyncio.sleep(600)
         flat = await get_flat_id_cached()
         if flat:
             try:
@@ -1460,5 +1510,5 @@ app.on_startup.append(on_start)
 app.on_cleanup.append(on_stop)
 
 if __name__ == "__main__":
-    log.info("Starting Lanta Camera Proxy v2.1.1 on port %d", PORT)
+    log.info("Starting Lanta Camera Proxy v2.1.2 on port %d", PORT)
     web.run_app(app, host="0.0.0.0", port=PORT)
