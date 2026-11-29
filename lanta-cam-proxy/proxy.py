@@ -1225,7 +1225,7 @@ async def publish_discovery(client, flat: str):
         "identifiers": [uid],
         "name": "Домофон LanTa",
         "manufacturer": "LanTa (SmartYard)",
-        "model": "Domophone Proxy v2.1.0",
+        "model": "Domophone Proxy v2.1.1",
     }
 
     def sw(name, entity, icon):
@@ -1460,5 +1460,5 @@ app.on_startup.append(on_start)
 app.on_cleanup.append(on_stop)
 
 if __name__ == "__main__":
-    log.info("Starting Lanta Camera Proxy v2.1.0 on port %d", PORT)
+    log.info("Starting Lanta Camera Proxy v2.1.1 on port %d", PORT)
     web.run_app(app, host="0.0.0.0", port=PORT)
