@@ -74,6 +74,8 @@ MSK = timezone(timedelta(hours=3))
 # База имён людей (faces / keys / phones)
 # ---------------------------------------------------------------------------
 PEOPLE_FILE = "/data/lanta_people.json"
+FACES_IMG_DIR = "/data/faces_img"
+os.makedirs(FACES_IMG_DIR, exist_ok=True)
 people = {"faces": {}, "keys": {}, "phones": {}}
 
 
@@ -621,24 +623,89 @@ async def force_ref(request):
 # ---------------------------------------------------------------------------
 # /people — имена людей (лица / ключи / телефоны)
 # ---------------------------------------------------------------------------
+def local_face_path(fid: str) -> str:
+    return os.path.join(FACES_IMG_DIR, f"{fid}.jpg")
+
+
+async def ensure_local_face(fid: str, url: str) -> str:
+    path = local_face_path(fid)
+    if os.path.exists(path) and os.path.getsize(path) > 0:
+        return path
+    if not url:
+        return ""
+    full = url if url.startswith("http") else f"{API_BASE}{url}"
+    try:
+        s = await http_sess()
+        async with s.get(full, timeout=aiohttp.ClientTimeout(total=15)) as r:
+            if r.status == 200:
+                data = await r.read()
+                if data:
+                    with open(path, "wb") as f:
+                        f.write(data)
+                    return path
+    except Exception as e:
+        log.warning("ensure_local_face %s error: %s", fid, e)
+    return ""
+
+
+async def _find_face_preview_in_events(fid: str) -> str:
+    evs = list(door_state.get("events", []))
+    if not evs:
+        flat = await get_flat_id_cached()
+        if flat:
+            now = datetime.now(MSK)
+            for day in (now.strftime("%Y-%m-%d"), (now - timedelta(days=1)).strftime("%Y-%m-%d")):
+                evs.extend(await fetch_plog(flat, day))
+    for ev in evs:
+        if str(ev.get("event") or "") == "5":
+            dx = _detailx(ev)
+            if str(dx.get("faceId") or "") == fid:
+                p = ev.get("preview") or ""
+                if p:
+                    return p
+    return ""
+
+
 async def load_faces() -> dict:
     flat = await get_flat_id_cached()
-    if not flat:
-        return {}
     out = {}
-    try:
-        st, d = await api_post("/api/frs/listFaces", {"flatId": flat})
-        arr = d.get("data") if isinstance(d, dict) else d
-        if st == 200 and isinstance(arr, list):
-            for f in arr:
-                if isinstance(f, dict):
-                    fid = str(f.get("faceId") or "")
-                    img = f.get("image") or ""
-                    if fid:
-                        out[fid] = img
-                        faces_cache[fid] = img
-    except Exception as e:
-        log.warning("load_faces error: %s", e)
+    if flat:
+        try:
+            st, d = await api_post("/api/frs/listFaces", {"flatId": flat})
+            arr = d.get("data") if isinstance(d, dict) else d
+            if st == 200 and isinstance(arr, list):
+                for f in arr:
+                    if isinstance(f, dict):
+                        fid = str(f.get("faceId") or "")
+                        img = f.get("image") or ""
+                        if fid:
+                            out[fid] = img
+                            faces_cache[fid] = img
+        except Exception as e:
+            log.warning("load_faces error: %s", e)
+
+    # лица, перенесённые с основного аккаунта: есть в people, но нет в listFaces
+    for fid in people.get("faces", {}):
+        if fid and fid not in out:
+            out[fid] = ""
+            faces_cache[fid] = ""
+
+    # для fid без локального файла и без ссылки ищем preview в журнале событий
+    for fid, img_url in list(out.items()):
+        if img_url:
+            continue
+        lp = local_face_path(fid)
+        if os.path.exists(lp) and os.path.getsize(lp) > 0:
+            continue
+        preview = await _find_face_preview_in_events(fid)
+        if preview:
+            out[fid] = preview
+            faces_cache[fid] = preview
+
+    # сохраняем эталонные фото локально на диск
+    for fid, img_url in list(out.items()):
+        await ensure_local_face(fid, img_url)
+
     return out
 
 
@@ -696,10 +763,16 @@ async def people_page(request):
     parts.append('<h4>Лица (распознавание)</h4>')
     if faces:
         parts.append('<table cellpadding="4">')
-        for fid, _img in sorted(faces.items()):
+        for fid, img in sorted(faces.items()):
             name = people.get("faces", {}).get(fid, "")
+            lp = local_face_path(fid)
+            has_local = os.path.exists(lp) and os.path.getsize(lp) > 0
+            has_img = has_local or bool(img)
             parts.append('<tr>')
-            parts.append(f'<td><img src="/face_img/{esc(fid)}" width="72" height="72" style="object-fit:cover"></td>')
+            if has_img:
+                parts.append(f'<td><img src="/face_img/{esc(fid)}" width="72" height="72" style="object-fit:cover"></td>')
+            else:
+                parts.append('<td><span style="display:inline-block;width:72px;height:72px;background:#eee;text-align:center;line-height:72px;color:#888">Нет фото</span></td>')
             parts.append(f'<td>faceId<br><small>{esc(fid)}</small></td>')
             parts.append(f'<td><input name="face_{esc(fid)}" value="{esc(name)}" placeholder="Имя"></td>')
             parts.append('</tr>')
@@ -755,6 +828,13 @@ async def people_save(request):
 
 async def face_img(request):
     fid = request.match_info["face_id"]
+    path = local_face_path(fid)
+    if os.path.exists(path) and os.path.getsize(path) > 0:
+        try:
+            with open(path, "rb") as f:
+                return web.Response(body=f.read(), content_type="image/jpeg")
+        except Exception as e:
+            log.warning("face_img local read %s error: %s", fid, e)
     img = faces_cache.get(fid)
     if not img:
         await load_faces()
@@ -767,7 +847,13 @@ async def face_img(request):
         async with s.get(url, timeout=aiohttp.ClientTimeout(total=15)) as r:
             if r.status != 200:
                 return web.Response(status=r.status)
-            return web.Response(body=await r.read(), content_type=r.headers.get("Content-Type", "image/jpeg"))
+            data = await r.read()
+            try:
+                with open(path, "wb") as f:
+                    f.write(data)
+            except Exception:
+                pass
+            return web.Response(body=data, content_type=r.headers.get("Content-Type", "image/jpeg"))
     except Exception as e:
         log.warning("face_img %s error: %s", fid, e)
         return web.Response(status=502, text="fetch error")
@@ -811,10 +897,10 @@ def _face_tier(f: dict) -> int:
     return 1
 
 
-def stitch_preview(ev: dict, all_events) -> str:
+def _best_face_event(ev: dict, all_events):
     cands = _find_face_candidates(ev, all_events)
     if not cands:
-        return ""
+        return None
     best = None
     best_tier = -1
     best_delta = None
@@ -824,9 +910,17 @@ def stitch_preview(ev: dict, all_events) -> str:
             best = f
             best_tier = tier
             best_delta = delta
-    if best:
-        return best.get("preview") or ""
-    return ""
+    return best
+
+
+def stitch_preview(ev: dict, all_events) -> str:
+    best = _best_face_event(ev, all_events)
+    return (best.get("preview") or "") if best else ""
+
+
+def _best_face_id(ev: dict, all_events) -> str:
+    best = _best_face_event(ev, all_events)
+    return str(_detailx(best).get("faceId") or "") if best else ""
 
 
 def match_known_face(ev: dict, all_events) -> str:
@@ -898,6 +992,16 @@ async def finalize_event(ev, code, person, is_known, is_dup, face_id, key, phone
         except Exception as e:
             log.warning("preview download failed (%s): %s", url, e)
 
+    # не удалось скачать живой кадр — подставляем локальное эталонное фото лица
+    if not preview_bytes and face_id:
+        lp = local_face_path(face_id)
+        if os.path.exists(lp) and os.path.getsize(lp) > 0:
+            try:
+                with open(lp, "rb") as f:
+                    preview_bytes = f.read()
+            except Exception as e:
+                log.warning("local face read %s error: %s", face_id, e)
+
     event_data = {
         "uuid": str(ev.get("uuid") or ""),
         "event_code": code,
@@ -911,6 +1015,7 @@ async def finalize_event(ev, code, person, is_known, is_dup, face_id, key, phone
         "key": key,
         "phone": phone,
         "face_id": face_id,
+        "face_preview": f"/face_img/{face_id}" if face_id else "",
         "date": date_str,
         "iso_date": iso,
         "preview_url": preview_url,
@@ -960,6 +1065,7 @@ async def process_events(all_events, new_events):
             key = str(dx.get("key") or ev.get("detail") or "")
             person = people.get("keys", {}).get(key, "")
             is_known = bool(person)
+            face_id = _best_face_id(ev, all_events)
         elif code == "4":
             phone = norm_phone(str(dx.get("phone") or ""))
             person = people.get("phones", {}).get(phone, "")
@@ -969,8 +1075,9 @@ async def process_events(all_events, new_events):
             is_known = bool(person)
             if not is_known:
                 person = "Неизвестный (по коду)"
+            face_id = _best_face_id(ev, all_events)
         elif code in ("1", "2"):
-            pass
+            face_id = _best_face_id(ev, all_events)
 
         # дедупликация одного прохода (двор 1063 -> подъезд 1059 -> лифт 1061)
         is_dup = False
