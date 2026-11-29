@@ -1,4 +1,5 @@
 import asyncio, html, json, logging, os, re, socket, ssl, time, uuid
+from collections import deque
 import aiohttp
 import aiomqtt
 from datetime import datetime, timezone, timedelta
@@ -138,6 +139,8 @@ last_seen = {}            # person -> {"ts": epoch, "objectId": str}
 token_status = {"valid": None, "reason": ""}
 _plog_initialized = False
 _mqtt_states_inited = False
+recent_events = deque(maxlen=20)   # компактная история: [{dt, ev, code, who, door}]
+_seen_uuids = deque(maxlen=100)    # защита от повторного добавления одного uuid
 
 EVENT_TYPES = {
     "1": "Звонок в домофон",
@@ -1113,6 +1116,33 @@ def _door_slug(door: str, obj_id: str = "") -> str:
     return _slugify(text)[:25].lower()
 
 
+def _who_label(person, is_known, code) -> str:
+    if person and is_known:
+        return person
+    if code == "6":
+        return "По коду"
+    if code in ("1", "2"):
+        return "Гость"
+    return "Посетитель"
+
+
+def _make_recent_entry(dt_str, code, person, is_known, door, obj_id) -> dict:
+    return {
+        "dt": dt_str,
+        "ev": EVENT_TYPES.get(code, code),
+        "code": str(code),
+        "who": _who_label(person, is_known, code),
+        "door": _door_slug(door, obj_id),
+    }
+
+
+def _fmt_dt(ts_str) -> str:
+    try:
+        return datetime.fromisoformat(str(ts_str)).strftime("%Y-%m-%d %H:%M:%S")
+    except Exception:
+        return str(ts_str)
+
+
 EVENT_SHORT = {"1": "звонок", "2": "звонок", "3": "ключ", "4": "приложение", "5": "лицо", "6": "код"}
 
 
@@ -1221,6 +1251,143 @@ async def cleanup_loop():
         await asyncio.sleep(86400)
 
 
+def _load_recent_from_log_sync() -> list:
+    """Читает последние события из архивного лога (текущий и прошлый месяц)."""
+    base = _archive_base()
+    now = datetime.now(MSK)
+    months = [now.strftime("%Y-%m"), (now.replace(day=1) - timedelta(days=1)).strftime("%Y-%m")]
+    entries = []
+    seen = set()
+    for month in months:
+        path = os.path.join(base, "logs", f"{month}.jsonl")
+        if not os.path.exists(path):
+            continue
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                lines = f.readlines()
+        except Exception as e:
+            log.warning("recent log read failed %s: %s", path, e)
+            continue
+        for line in reversed(lines):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except Exception:
+                continue
+            code = str(rec.get("event_code") or "")
+            if code not in EVENT_TYPES:
+                continue
+            u = str(rec.get("uuid") or "")
+            if u and u in seen:
+                continue
+            if u:
+                seen.add(u)
+            entries.append(_make_recent_entry(
+                _fmt_dt(rec.get("timestamp") or ""),
+                code,
+                str(rec.get("person") or ""),
+                bool(rec.get("is_known")),
+                str(rec.get("door") or ""),
+                str(rec.get("objectId") or ""),
+            ))
+            if len(entries) >= 20:
+                return entries
+    return entries
+
+
+def _collect_recent_from_events(events) -> list:
+    """Из списка событий plog (новые → старые) собирает до 20 компактных записей."""
+    entries = []
+    seen_uuid = set()
+    last_door = {}  # (objectId, who_key) -> timestamp
+    for ev in events:
+        code = str(ev.get("event") or "")
+        if code not in EVENT_TYPES:
+            continue
+        dx = _detailx(ev)
+        obj = str(ev.get("objectId") or "")
+        u = str(ev.get("uuid") or "")
+        person = ""
+        is_known = False
+        who_key = ""
+        if code == "5":
+            fid = str(dx.get("faceId") or "")
+            person = people.get("faces", {}).get(fid, "")
+            is_known = bool(person)
+            if not is_known:
+                continue  # неизвестное лицо — анти-спам
+            who_key = f"face:{fid}"
+        elif code == "3":
+            key = str(dx.get("key") or ev.get("detail") or "")
+            person = people.get("keys", {}).get(key, "")
+            is_known = bool(person)
+            who_key = f"key:{key}"
+        elif code == "4":
+            phone = norm_phone(str(dx.get("phone") or ""))
+            person = people.get("phones", {}).get(phone, "")
+            is_known = bool(person)
+            who_key = f"phone:{phone}"
+        elif code == "6":
+            person = match_known_face(ev, events)
+            is_known = bool(person)
+            who_key = f"code:{str(dx.get('code') or ev.get('detail') or '')}"
+        else:  # 1, 2 — звонки
+            who_key = f"call:{code}"
+
+        if u and u in seen_uuid:
+            continue
+        dt = parse_dt(ev.get("date"))
+        ts = dt.timestamp() if dt else time.time()
+        dk = (obj, who_key)
+        if dk in last_door and (ts - last_door[dk]) < 35:
+            continue  # дубликат склейки на одной двери
+        last_door[dk] = ts
+        if u:
+            seen_uuid.add(u)
+        entries.append(_make_recent_entry(
+            ev.get("date") or "",
+            code, person, is_known,
+            ev.get("mechanizmaDescription") or obj,
+            obj,
+        ))
+        if len(entries) >= 20:
+            break
+    return entries
+
+
+async def publish_sensor_state():
+    """Публикует состояние и атрибуты сенсора последнего события (включая recent_events)."""
+    if not MQTT_HOST:
+        return
+    flat = flat_id_cache or await get_flat_id_cached()
+    if not flat:
+        return
+    root = f"lanta/{flat}"
+    ev = door_state.get("last_event")
+    attrs = dict(ev) if ev else {}
+    attrs["recent_events"] = list(recent_events)
+    state_val = ev.get("event_type") if ev else (recent_events[0]["ev"] if recent_events else "")
+    await mqtt_publish(f"{root}/sensor/last_event/state", state_val, retain=True)
+    await mqtt_publish(f"{root}/sensor/last_event/attributes", json.dumps(attrs, ensure_ascii=False), retain=True)
+
+
+async def init_recent_events():
+    """Инициализация истории из архивного лога при старте."""
+    try:
+        entries = await asyncio.to_thread(_load_recent_from_log_sync)
+    except Exception as e:
+        log.warning("recent events log init failed: %s", e)
+        entries = []
+    if entries:
+        recent_events.clear()
+        for entry in entries:
+            recent_events.append(entry)
+        log.info("recent_events инициализированы из лога: %d событий", len(recent_events))
+        await publish_sensor_state()
+
+
 async def finalize_event(ev, code, person, is_known, is_dup, face_id, key, phone, preview_url, dx):
     obj_id = str(ev.get("objectId") or "")
     door = ev.get("mechanizmaDescription") or obj_id
@@ -1276,6 +1443,13 @@ async def finalize_event(ev, code, person, is_known, is_dup, face_id, key, phone
         door, obj_id, matched_cam_id, person, is_known, detail, preview_bytes,
     )
 
+    # обновляем компактную историю recent_events (без дублей прохода и uuid)
+    ev_uuid = str(ev.get("uuid") or "")
+    if not is_dup and (not ev_uuid or ev_uuid not in _seen_uuids):
+        if ev_uuid:
+            _seen_uuids.append(ev_uuid)
+        recent_events.appendleft(_make_recent_entry(date_str, code, person, is_known, door, obj_id))
+
     event_data = {
         "uuid": str(ev.get("uuid") or ""),
         "event_code": code,
@@ -1298,6 +1472,7 @@ async def finalize_event(ev, code, person, is_known, is_dup, face_id, key, phone
         "local_preview": "/event_preview",
         "door_code": door_code,
         "saved_photo": saved_photo_path,
+        "recent_events": list(recent_events),
     }
     door_state["last_event"] = event_data
     if preview_bytes:
@@ -1393,8 +1568,16 @@ async def poll_plog():
             yev = await fetch_plog(flat, yday)
             if yev:
                 door_state["last_uuid"] = yev[0].get("uuid")
+                events = yev
         _plog_initialized = True
         log.info("plog initialized, last_uuid=%s", door_state.get("last_uuid"))
+        # инициализация истории из plog, если архивный лог не дал данных
+        if not recent_events and events:
+            for entry in _collect_recent_from_events(events):
+                recent_events.append(entry)
+            if recent_events:
+                log.info("recent_events инициализированы из plog: %d событий", len(recent_events))
+                await publish_sensor_state()
         return
 
     if not events:
@@ -1512,7 +1695,7 @@ async def publish_discovery(client, flat: str):
         "identifiers": [uid],
         "name": "Домофон LanTa",
         "manufacturer": "LanTa (SmartYard)",
-        "model": "Domophone Proxy v2.2.1",
+        "model": "Domophone Proxy v2.2.2",
     }
 
     def sw(name, entity, icon):
@@ -1652,6 +1835,7 @@ async def mqtt_loop():
                         await client.publish(f"{root}/binary_sensor/door_code/state", "OFF", qos=1, retain=True)
                         await client.publish(f"{root}/binary_sensor/call/state", "OFF", qos=1, retain=True)
                         await poll_intercom()
+                        await publish_sensor_state()
                         _mqtt_states_inited = True
                     await client.subscribe("lanta/+/switch/+/set")
                 else:
@@ -1712,6 +1896,7 @@ async def on_start(app):
     app["mqtt"] = asyncio.create_task(mqtt_loop())
     app["cleanup"] = asyncio.create_task(cleanup_loop())
     asyncio.create_task(get_flat_id_cached())
+    asyncio.create_task(init_recent_events())
 
 
 async def on_stop(app):
@@ -1750,5 +1935,5 @@ app.on_startup.append(on_start)
 app.on_cleanup.append(on_stop)
 
 if __name__ == "__main__":
-    log.info("Starting Lanta Camera Proxy v2.2.1 on port %d", PORT)
+    log.info("Starting Lanta Camera Proxy v2.2.2 on port %d", PORT)
     web.run_app(app, host="0.0.0.0", port=PORT)
