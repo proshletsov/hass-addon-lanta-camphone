@@ -571,12 +571,12 @@ async def proxy_stream(request):
 async def proxy_preview(request):
     cid = int(request.match_info["cam_id"])
     cam = cameras.get(cid)
-    if not cam or not cam.get("preview_url"):
+    if not cam:
         return web.Response(status=404)
-    s = await http_sess()
-    async with s.get(cam["preview_url"]) as r:
-        ctype = r.headers.get("Content-Type", "image/jpeg")
-        return web.Response(body=await r.read(), content_type=ctype)
+    data = await grab_cam_jpeg(cam)
+    if not data:
+        return web.Response(status=404)
+    return web.Response(body=data, content_type="image/jpeg")
 
 
 async def proxy_ts(request):
@@ -975,43 +975,79 @@ async def _flash_off(topic: str, seconds: int):
 DOOR_KEYWORDS = ("лифт", "двор", "подъезд", "лестница", "вход", "улица")
 
 
-async def _door_camera_preview(door: str) -> bytes:
-    """Живой JPEG-кадр с камеры, соответствующей двери события."""
-    if not cameras:
-        return b""
-    dl = (door or "").lower()
+async def grab_cam_jpeg(cam: dict) -> bytes:
+    """Живой JPEG-кадр камеры: сначала preview_url, затем кадр из HLS через ffmpeg."""
+    prev = cam.get("preview_url") or ""
+    if prev:
+        try:
+            s = await http_sess()
+            async with s.get(prev, timeout=aiohttp.ClientTimeout(total=4)) as r:
+                if r.status == 200:
+                    ct = (r.headers.get("Content-Type") or "").lower()
+                    if "image" in ct:
+                        data = await r.read()
+                        if len(data) > 1000:
+                            return data
+        except Exception as e:
+            log.warning("grab_cam_jpeg preview failed (%s): %s", prev, e)
 
-    best = None
+    link = cam.get("link_video") or ""
+    if not link:
+        return b""
+    cmd = [FFMPEG, "-hide_banner", "-loglevel", "error", "-y",
+           "-i", link, "-frames:v", "1", "-q:v", "3",
+           "-f", "image2pipe", "-vcodec", "mjpeg", "-"]
+    proc = None
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout=8)
+    except asyncio.TimeoutError:
+        log.warning("grab_cam_jpeg ffmpeg timeout: %s", link)
+        if proc is not None and proc.returncode is None:
+            try:
+                proc.kill()
+                await proc.wait()
+            except Exception:
+                pass
+        return b""
+    except Exception as e:
+        log.warning("grab_cam_jpeg ffmpeg error: %s", e)
+        return b""
+    if out and len(out) > 1000 and out[:2] == b"\xff\xd8":
+        return out
+    return b""
+
+
+async def _match_door_camera(door: str):
+    """Возвращает (cam_id, cam) для двери события; при пустом списке — обновляет камеры."""
+    if not cameras:
+        try:
+            await refresh_cameras()
+        except Exception as e:
+            log.warning("refresh_cameras error (door match): %s", e)
+    if not cameras:
+        return None, None
+    dl = (door or "").lower()
+    best_id, best = None, None
     # 1) совпадение ключевого слова из door с названием камеры
-    for _cid, cam in cameras.items():
+    for cid, cam in cameras.items():
         title = (cam.get("title") or "").lower()
         if any(kw in dl and kw in title for kw in DOOR_KEYWORDS):
-            best = cam
+            best_id, best = cid, cam
             break
     # 2) первая камера подъезда
     if best is None:
-        for _cid, cam in cameras.items():
+        for cid, cam in cameras.items():
             if "подъезд" in (cam.get("title") or "").lower():
-                best = cam
+                best_id, best = cid, cam
                 break
     # 3) первая доступная камера
     if best is None:
-        for _cid, cam in cameras.items():
-            best = cam
+        for cid, cam in cameras.items():
+            best_id, best = cid, cam
             break
-    if best is None:
-        return b""
-    prev = best.get("preview_url") or ""
-    if not prev:
-        return b""
-    try:
-        s = await http_sess()
-        async with s.get(prev, timeout=aiohttp.ClientTimeout(total=15)) as r:
-            if r.status == 200:
-                return await r.read()
-    except Exception as e:
-        log.warning("door camera preview failed (%s): %s", prev, e)
-    return b""
+    return best_id, best
 
 
 async def finalize_event(ev, code, person, is_known, is_dup, face_id, key, phone, preview_url, dx):
@@ -1022,6 +1058,9 @@ async def finalize_event(ev, code, person, is_known, is_dup, face_id, key, phone
     iso = dt.isoformat() if dt else ""
     code_val = str(dx.get("code") or ev.get("detail") or "")
     door_code = str((door_state.get("settings") or {}).get("doorCode", "") or "")
+
+    # камера двери определяется ВСЕГДА (cam_id нужен для записи ролика через go2rtc)
+    matched_cam_id, matched_cam = await _match_door_camera(door)
 
     preview_bytes = b""
     if preview_url:
@@ -1044,9 +1083,9 @@ async def finalize_event(ev, code, person, is_known, is_dup, face_id, key, phone
             except Exception as e:
                 log.warning("local face read %s error: %s", face_id, e)
 
-    # последний шанс: живой кадр с подходящей камеры двери
-    if not preview_bytes:
-        preview_bytes = await _door_camera_preview(door)
+    # последний шанс: живой кадр с камеры двери
+    if not preview_bytes and matched_cam is not None:
+        preview_bytes = await grab_cam_jpeg(matched_cam)
 
     event_data = {
         "uuid": str(ev.get("uuid") or ""),
@@ -1057,6 +1096,7 @@ async def finalize_event(ev, code, person, is_known, is_dup, face_id, key, phone
         "is_duplicate_pass": is_dup,
         "door": door,
         "objectId": obj_id,
+        "cam_id": matched_cam_id,
         "code": code_val,
         "key": key,
         "phone": phone,
@@ -1078,10 +1118,11 @@ async def finalize_event(ev, code, person, is_known, is_dup, face_id, key, phone
         flat = flat_id_cache
         if flat:
             root = f"lanta/{flat}"
-            await mqtt_publish(f"{root}/sensor/last_event/state", event_data["event_type"], retain=True)
-            await mqtt_publish(f"{root}/sensor/last_event/attributes", json.dumps(event_data, ensure_ascii=False), retain=True)
+            # сначала кадр, затем state/attributes — чтобы триггер по uuid уже видел свежий кадр
             if preview_bytes:
                 await mqtt_publish(f"{root}/camera/last_frame", preview_bytes, retain=True)
+            await mqtt_publish(f"{root}/sensor/last_event/state", event_data["event_type"], retain=True)
+            await mqtt_publish(f"{root}/sensor/last_event/attributes", json.dumps(event_data, ensure_ascii=False), retain=True)
             if code == "6":
                 await flash_binary(f"{root}/binary_sensor/door_code/state")
             elif code in ("1", "2"):
@@ -1274,7 +1315,7 @@ async def publish_discovery(client, flat: str):
         "identifiers": [uid],
         "name": "Домофон LanTa",
         "manufacturer": "LanTa (SmartYard)",
-        "model": "Domophone Proxy v2.1.2",
+        "model": "Domophone Proxy v2.1.3",
     }
 
     def sw(name, entity, icon):
@@ -1510,5 +1551,5 @@ app.on_startup.append(on_start)
 app.on_cleanup.append(on_stop)
 
 if __name__ == "__main__":
-    log.info("Starting Lanta Camera Proxy v2.1.2 on port %d", PORT)
+    log.info("Starting Lanta Camera Proxy v2.1.3 on port %d", PORT)
     web.run_app(app, host="0.0.0.0", port=PORT)
