@@ -1083,18 +1083,34 @@ async def _match_door_camera(door: str, obj_id: str = ""):
 # ---------------------------------------------------------------------------
 # Архив фото и логов событий
 # ---------------------------------------------------------------------------
-_ILLEGAL_CHARS = set('/\\:*?"<>|')
-
-
-def _sanitize_name(s) -> str:
+def _slugify(s) -> str:
+    """Строгая очистка сегмента имени файла: только буквы/цифры/дефис/подчёркивание."""
     out = []
     for ch in (s or ""):
-        if ch in _ILLEGAL_CHARS or ch.isspace():
-            out.append("_")
-        else:
+        if ch.isalpha() or ch.isdigit() or ch in "-_":
             out.append(ch)
+        else:
+            out.append("_")
     res = re.sub(r"_+", "_", "".join(out)).strip("_")
     return res or "unknown"
+
+
+DOOR_OBJECT_SLUG = {
+    "1063": "двор",
+    "1059": "лестница",
+    "1061": "лифт",
+}
+
+
+def _door_slug(door: str, obj_id: str = "") -> str:
+    """Короткое имя двери для файла: objectId -> скобки [...] -> очищенный door."""
+    if obj_id in DOOR_OBJECT_SLUG:
+        return DOOR_OBJECT_SLUG[obj_id]
+    m = re.search(r"\[([^\]]+)\]", door or "")
+    text = m.group(1) if m else (door or "")
+    if "/" in text:
+        text = text.rsplit("/", 1)[-1]
+    return _slugify(text)[:25].lower()
 
 
 EVENT_SHORT = {"1": "звонок", "2": "звонок", "3": "ключ", "4": "приложение", "5": "лицо", "6": "код"}
@@ -1135,9 +1151,9 @@ async def save_event_archive(dt, ev_uuid, code, event_name, door, obj_id, cam_id
     if preview_bytes:
         try:
             ts = now.strftime("%H-%M-%S")
-            door_slug = _sanitize_name(door)
+            door_slug = _door_slug(door, obj_id)
             ev_slug = EVENT_SHORT.get(code, code)
-            det_slug = _sanitize_name(person if person else detail)
+            det_slug = _slugify(person if person else detail)
             short_uuid = re.sub(r"[^0-9a-fA-F]", "", str(ev_uuid))[:8] or "00000000"
             filename = f"{ts}_{door_slug}_{ev_slug}_{det_slug}_{short_uuid}.jpg"
             photo_path = os.path.join(
@@ -1496,7 +1512,7 @@ async def publish_discovery(client, flat: str):
         "identifiers": [uid],
         "name": "Домофон LanTa",
         "manufacturer": "LanTa (SmartYard)",
-        "model": "Domophone Proxy v2.2.0",
+        "model": "Domophone Proxy v2.2.1",
     }
 
     def sw(name, entity, icon):
@@ -1734,5 +1750,5 @@ app.on_startup.append(on_start)
 app.on_cleanup.append(on_stop)
 
 if __name__ == "__main__":
-    log.info("Starting Lanta Camera Proxy v2.2.0 on port %d", PORT)
+    log.info("Starting Lanta Camera Proxy v2.2.1 on port %d", PORT)
     web.run_app(app, host="0.0.0.0", port=PORT)
