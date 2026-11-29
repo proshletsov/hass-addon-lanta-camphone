@@ -964,9 +964,11 @@ async def fetch_plog(flat: str, day: str):
         log.warning("plog fetch error: %s", e)
         return []
     if st != 200:
+        log.warning("plog fetch: неожиданный статус %s (day=%s)", st, day)
         return []
     arr = d.get("data") if isinstance(d, dict) else d
     if not isinstance(arr, list):
+        log.warning("plog fetch: неожиданная структура ответа (day=%s)", day)
         return []
     out = [dict(x) for x in arr if isinstance(x, dict)]
     out.sort(key=lambda x: (str(x.get("date") or ""), str(x.get("uuid") or "")), reverse=True)
@@ -1554,6 +1556,7 @@ async def poll_plog():
     global _plog_initialized
     flat = await get_flat_id_cached()
     if not flat:
+        log.warning("poll_plog: flatId не определён, опрос пропущен")
         return
     now = datetime.now(MSK)
     day = now.strftime("%Y-%m-%d")
@@ -1570,7 +1573,8 @@ async def poll_plog():
                 door_state["last_uuid"] = yev[0].get("uuid")
                 events = yev
         _plog_initialized = True
-        log.info("plog initialized, last_uuid=%s", door_state.get("last_uuid"))
+        log.info("plog initialized: day=%s last_uuid=%s events=%d recent_events=%d",
+                 day, door_state.get("last_uuid"), len(events), len(recent_events))
         # инициализация истории из plog, если архивный лог не дал данных
         if not recent_events and events:
             for entry in _collect_recent_from_events(events):
@@ -1602,8 +1606,8 @@ async def plog_loop():
     while True:
         try:
             await poll_plog()
-        except Exception as e:
-            log.error("plog loop error: %s", e)
+        except Exception:
+            log.exception("plog loop error")
         await asyncio.sleep(PLOG_POLL_INTERVAL)
 
 
@@ -1695,7 +1699,7 @@ async def publish_discovery(client, flat: str):
         "identifiers": [uid],
         "name": "Домофон LanTa",
         "manufacturer": "LanTa (SmartYard)",
-        "model": "Domophone Proxy v2.2.2",
+        "model": "Domophone Proxy v2.2.3",
     }
 
     def sw(name, entity, icon):
@@ -1935,5 +1939,5 @@ app.on_startup.append(on_start)
 app.on_cleanup.append(on_stop)
 
 if __name__ == "__main__":
-    log.info("Starting Lanta Camera Proxy v2.2.2 on port %d", PORT)
+    log.info("Starting Lanta Camera Proxy v2.2.3 on port %d", PORT)
     web.run_app(app, host="0.0.0.0", port=PORT)
