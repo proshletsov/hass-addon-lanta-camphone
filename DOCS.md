@@ -1,8 +1,8 @@
-# Lanta Camera Proxy — Документация (v2.1.4)
+# Lanta Camera Proxy — Документация (v2.2.0)
 
 Прокси-сервер для камер видеонаблюдения и домофонов провайдера **ЛанТа** (`mobile.lanta-net.ru`) с авторизацией по звонку или токену.
 
-Версия **2.1.4** добавляет интеграцию домофона через **MQTT Auto-Discovery**: устройство
+Версия **2.2.0** добавляет интеграцию домофона через **MQTT Auto-Discovery**: устройство
 «Домофон LanTa» появляется в Home Assistant автоматически, без правки `configuration.yaml`.
 
 ---
@@ -32,6 +32,10 @@
 | `mqtt_port` | int? | `1883` | Порт MQTT. |
 | `mqtt_user` | str? | `""` | Логин MQTT. |
 | `mqtt_pass` | password? | `""` | Пароль MQTT. |
+| `archive_enabled` | bool | `true` | Сохранять фото и логи событий домофона. |
+| `storage_mode` | list | `external` | `local` — архив в `/media/lanta`; `external` — в `external_storage_path`. |
+| `external_storage_path` | str | `/media/Lanta_Archive` | Путь к примонтированной SMB-шаре для архива. |
+| `archive_retention_days` | int(0–3650) | `90` | Срок хранения фото в днях; `0` — не удалять старые. |
 
 > Параметры MQTT (`mqtt_host`, `mqtt_port`, `mqtt_user`, `mqtt_pass`) можно не заполнять —
 > надстройка забирает настройки брокера у Supervisor автоматически
@@ -181,3 +185,33 @@ actions:
 - **Устройство не появилось** — убедитесь, что в HA включена интеграция **MQTT** и брокер запущен;
   проверьте лог надстройки на строку `MQTT connected to ...`.
 - **Статус токена LanTa = ON** — обновите токен на `http://<IP>:8199/auth`.
+
+---
+
+## 10. Архив фото и логов событий
+
+Если `archive_enabled: true`, надстройка сохраняет фото событий и лог в выбранное хранилище:
+
+- **`storage_mode: local`** — базовый путь `/media/lanta`.
+- **`storage_mode: external`** — базовый путь из `external_storage_path` (примонтированная SMB-шара).
+  Если внешняя шара временно недоступна, надстройка логирует предупреждение и мягко
+  переключается на `/media/lanta` (поллер событий при этом не падает).
+
+Структура:
+
+```text
+<base>/photos/YYYY/MM/DD/HH-MM-SS_<дверь>_<событие>_<кто>_<uuid8>.jpg
+<base>/logs/YYYY-MM.jsonl
+```
+
+Лог — это JSON-строки (по одной на событие) с полями `timestamp`, `uuid`, `event_code`,
+`event_name`, `door`, `objectId`, `cam_id`, `person`, `is_known`, `detail`, `saved_photo_path`.
+
+Путь сохранённого фото также передаётся в атрибут `saved_photo` сенсора
+`poslednee_sobytie_domofona`.
+
+Ротация: раз в сутки (и через пару минут после старта) удаляются файлы в `photos` и `videos`
+старше `archive_retention_days` дней (если значение `> 0`), затем подчищаются опустевшие папки.
+
+База лиц (`/data/lanta_people.json`, `/data/faces_img/`) и авторизация (`/data/lanta_auth.json`)
+остаются строго в `/data` и в архив не входят.

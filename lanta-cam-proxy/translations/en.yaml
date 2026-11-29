@@ -1,0 +1,13 @@
+configuration:
+  archive_enabled:
+    name: Save event photos and logs
+    description: Enable archiving of intercom event photos and logs.
+  storage_mode:
+    name: Archive storage
+    description: "local — /media/lanta, external — the path from «External storage path»."
+  external_storage_path:
+    name: External storage path
+    description: Path to a mounted SMB share (e.g. /media/Lanta_Archive).
+  archive_retention_days:
+    name: Retention (days)
+    description: Delete archived photos older than N days. 0 — keep forever.

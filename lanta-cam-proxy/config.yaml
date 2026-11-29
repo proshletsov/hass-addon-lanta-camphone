@@ -1,7 +1,7 @@
 name: "Lanta Camera Proxy"
-version: "2.1.4"
+version: "2.2.0"
 slug: "lanta-cam-proxy-local"
-description: "Прокси камер LanTa (mobile.lanta-net.ru) + домофон через MQTT Auto-Discovery"
+description: "Прокси камер LanTa (mobile.lanta-net.ru) + домофон через MQTT Auto-Discovery + архив"
 arch:
   - amd64
   - aarch64
@@ -11,6 +11,8 @@ services:
   - "mqtt:need"
 ports:
   8199/tcp: 8199
+map:
+  - media:rw
 options:
   phone: ""
   bearer_token: ""
@@ -23,6 +25,10 @@ options:
   mqtt_port: 1883
   mqtt_user: ""
   mqtt_pass: ""
+  archive_enabled: true
+  storage_mode: "external"
+  external_storage_path: "/media/Lanta_Archive"
+  archive_retention_days: 90
 schema:
   phone: str?
   bearer_token: str?
@@ -35,4 +41,8 @@ schema:
   mqtt_port: int?
   mqtt_user: str?
   mqtt_pass: password?
+  archive_enabled: bool
+  storage_mode: list(local|external)
+  external_storage_path: str
+  archive_retention_days: int(0,3650)
 panel_icon: mdi:cctv

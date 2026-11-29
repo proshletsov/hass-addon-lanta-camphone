@@ -1,0 +1,13 @@
+configuration:
+  archive_enabled:
+    name: Сохранять фото и логи событий
+    description: Включить архивирование фото и логов событий домофона.
+  storage_mode:
+    name: Хранилище архива
+    description: "local — в /media/lanta, external — в путь из параметра «Путь к внешнему хранилищу»."
+  external_storage_path:
+    name: Путь к внешнему хранилищу
+    description: Путь к примонтированной SMB-шаре (например /media/Lanta_Archive).
+  archive_retention_days:
+    name: Срок хранения (дней)
+    description: Через сколько дней удалять старые фото. 0 — хранить бессрочно.

@@ -36,6 +36,22 @@ PLOG_POLL_INTERVAL = int(os.environ.get("PLOG_POLL_INTERVAL", "7"))
 DEDUP_WINDOW = int(os.environ.get("DEDUP_WINDOW", "180"))
 INTERCOM_POLL_INTERVAL = int(os.environ.get("INTERCOM_POLL_INTERVAL", "30"))
 
+
+# Архив фото/логов событий — опции читаются напрямую из /data/options.json
+def _load_options() -> dict:
+    try:
+        with open("/data/options.json", "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+_options = _load_options()
+ARCHIVE_ENABLED = bool(_options.get("archive_enabled", True))
+STORAGE_MODE = str(_options.get("storage_mode", "external") or "external")
+EXTERNAL_STORAGE_PATH = str(_options.get("external_storage_path", "/media/Lanta_Archive") or "/media/Lanta_Archive")
+ARCHIVE_RETENTION_DAYS = int(_options.get("archive_retention_days", 90) or 0)
+
 cameras = {}
 last_refresh = 0
 _api_session = None
@@ -974,6 +990,13 @@ async def _flash_off(topic: str, seconds: int):
 
 DOOR_KEYWORDS = ("лифт", "двор", "подъезд", "лестница", "вход", "улица")
 
+# Строгий маппинг objectId -> ID камеры (для записи ролика через go2rtc: cam_<id>)
+DOOR_CAM_MAP = {
+    "1063": 3986,   # Подъезд / двор
+    "1059": 3987,   # Подъезд / лестница
+    "1061": 3988,   # Лифт
+}
+
 
 async def grab_cam_jpeg(cam: dict) -> bytes:
     """Живой JPEG-кадр камеры: сначала preview_url, затем кадр из HLS через ffmpeg."""
@@ -1019,7 +1042,7 @@ async def grab_cam_jpeg(cam: dict) -> bytes:
     return b""
 
 
-async def _match_door_camera(door: str):
+async def _match_door_camera(door: str, obj_id: str = ""):
     """Возвращает (cam_id, cam) для двери события; при пустом списке — обновляет камеры."""
     if not cameras:
         try:
@@ -1028,6 +1051,13 @@ async def _match_door_camera(door: str):
             log.warning("refresh_cameras error (door match): %s", e)
     if not cameras:
         return None, None
+
+    # 0) строгий маппинг objectId -> cam_id
+    if obj_id in DOOR_CAM_MAP:
+        cid = DOOR_CAM_MAP[obj_id]
+        if cid in cameras:
+            return cid, cameras[cid]
+
     dl = (door or "").lower()
     best_id, best = None, None
     # 1) совпадение ключевого слова из door с названием камеры
@@ -1050,6 +1080,131 @@ async def _match_door_camera(door: str):
     return best_id, best
 
 
+# ---------------------------------------------------------------------------
+# Архив фото и логов событий
+# ---------------------------------------------------------------------------
+_ILLEGAL_CHARS = set('/\\:*?"<>|')
+
+
+def _sanitize_name(s) -> str:
+    out = []
+    for ch in (s or ""):
+        if ch in _ILLEGAL_CHARS or ch.isspace():
+            out.append("_")
+        else:
+            out.append(ch)
+    res = re.sub(r"_+", "_", "".join(out)).strip("_")
+    return res or "unknown"
+
+
+EVENT_SHORT = {"1": "звонок", "2": "звонок", "3": "ключ", "4": "приложение", "5": "лицо", "6": "код"}
+
+
+def _archive_base() -> str:
+    if STORAGE_MODE == "external" and EXTERNAL_STORAGE_PATH:
+        p = EXTERNAL_STORAGE_PATH
+        try:
+            if os.path.ismount(p) or (os.path.isdir(p) and os.access(p, os.W_OK)):
+                return p
+        except Exception:
+            pass
+        log.warning("external storage %s недоступен — fallback на /media/lanta", p)
+    return "/media/lanta"
+
+
+def _write_file(path: str, data: bytes):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as f:
+        f.write(data)
+
+
+def _append_jsonl(path: str, entry: dict):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+
+async def save_event_archive(dt, ev_uuid, code, event_name, door, obj_id, cam_id,
+                             person, is_known, detail, preview_bytes) -> str:
+    """Сохраняет фото и лог события; возвращает путь к фото (или '')."""
+    if not ARCHIVE_ENABLED:
+        return ""
+    base = _archive_base()
+    now = dt or datetime.now(MSK)
+    saved = ""
+    if preview_bytes:
+        try:
+            ts = now.strftime("%H-%M-%S")
+            door_slug = _sanitize_name(door)
+            ev_slug = EVENT_SHORT.get(code, code)
+            det_slug = _sanitize_name(person if person else detail)
+            short_uuid = re.sub(r"[^0-9a-fA-F]", "", str(ev_uuid))[:8] or "00000000"
+            filename = f"{ts}_{door_slug}_{ev_slug}_{det_slug}_{short_uuid}.jpg"
+            photo_path = os.path.join(
+                base, "photos", f"{now.year:04d}", f"{now.month:02d}", f"{now.day:02d}", filename)
+            await asyncio.to_thread(_write_file, photo_path, preview_bytes)
+            saved = photo_path
+        except Exception as e:
+            log.warning("photo archive save failed: %s", e)
+
+    try:
+        entry = {
+            "timestamp": now.isoformat(),
+            "uuid": str(ev_uuid or ""),
+            "event_code": code,
+            "event_name": event_name,
+            "door": door,
+            "objectId": obj_id,
+            "cam_id": cam_id,
+            "person": person,
+            "is_known": is_known,
+            "detail": detail,
+            "saved_photo_path": saved,
+        }
+        log_path = os.path.join(base, "logs", f"{now.strftime('%Y-%m')}.jsonl")
+        await asyncio.to_thread(_append_jsonl, log_path, entry)
+    except Exception as e:
+        log.warning("event log append failed: %s", e)
+
+    return saved
+
+
+def _cleanup_archive_sync():
+    if ARCHIVE_RETENTION_DAYS <= 0:
+        return
+    base = _archive_base()
+    cutoff = time.time() - ARCHIVE_RETENTION_DAYS * 86400
+    for sub in ("photos", "videos"):
+        root = os.path.join(base, sub)
+        if not os.path.isdir(root):
+            continue
+        for dirpath, dirnames, filenames in os.walk(root, topdown=False):
+            for fn in filenames:
+                fp = os.path.join(dirpath, fn)
+                try:
+                    if os.path.getmtime(fp) < cutoff:
+                        os.remove(fp)
+                except Exception as e:
+                    log.warning("cleanup remove failed %s: %s", fp, e)
+            # подчищаем опустевшие папки DD/MM/YYYY, не трогая корень photos/videos
+            if dirpath != root:
+                try:
+                    os.rmdir(dirpath)
+                except OSError:
+                    pass
+
+
+async def cleanup_loop():
+    # первая очистка через пару минут после старта, далее — раз в сутки
+    await asyncio.sleep(120)
+    while True:
+        try:
+            await asyncio.to_thread(_cleanup_archive_sync)
+        except Exception as e:
+            log.error("archive cleanup error: %s", e)
+        await asyncio.sleep(86400)
+
+
 async def finalize_event(ev, code, person, is_known, is_dup, face_id, key, phone, preview_url, dx):
     obj_id = str(ev.get("objectId") or "")
     door = ev.get("mechanizmaDescription") or obj_id
@@ -1059,8 +1214,20 @@ async def finalize_event(ev, code, person, is_known, is_dup, face_id, key, phone
     code_val = str(dx.get("code") or ev.get("detail") or "")
     door_code = str((door_state.get("settings") or {}).get("doorCode", "") or "")
 
+    # деталь события для имени файла и лога
+    if code == "6":
+        detail = code_val
+    elif code == "3":
+        detail = key
+    elif code == "4":
+        detail = phone
+    elif code == "5":
+        detail = face_id
+    else:
+        detail = ""
+
     # камера двери определяется ВСЕГДА (cam_id нужен для записи ролика через go2rtc)
-    matched_cam_id, matched_cam = await _match_door_camera(door)
+    matched_cam_id, matched_cam = await _match_door_camera(door, obj_id)
 
     preview_bytes = b""
     if preview_url:
@@ -1087,6 +1254,12 @@ async def finalize_event(ev, code, person, is_known, is_dup, face_id, key, phone
     if not preview_bytes and matched_cam is not None:
         preview_bytes = await grab_cam_jpeg(matched_cam)
 
+    # сохраняем фото и лог события в архив (не блокируя event loop)
+    saved_photo_path = await save_event_archive(
+        dt, str(ev.get("uuid") or ""), code, EVENT_TYPES.get(code, code),
+        door, obj_id, matched_cam_id, person, is_known, detail, preview_bytes,
+    )
+
     event_data = {
         "uuid": str(ev.get("uuid") or ""),
         "event_code": code,
@@ -1108,6 +1281,7 @@ async def finalize_event(ev, code, person, is_known, is_dup, face_id, key, phone
         "preview_url": preview_url,
         "local_preview": "/event_preview",
         "door_code": door_code,
+        "saved_photo": saved_photo_path,
     }
     door_state["last_event"] = event_data
     if preview_bytes:
@@ -1322,7 +1496,7 @@ async def publish_discovery(client, flat: str):
         "identifiers": [uid],
         "name": "Домофон LanTa",
         "manufacturer": "LanTa (SmartYard)",
-        "model": "Domophone Proxy v2.1.4",
+        "model": "Domophone Proxy v2.2.0",
     }
 
     def sw(name, entity, icon):
@@ -1520,11 +1694,12 @@ async def on_start(app):
     app["plog"] = asyncio.create_task(plog_loop())
     app["intercom"] = asyncio.create_task(intercom_loop())
     app["mqtt"] = asyncio.create_task(mqtt_loop())
+    app["cleanup"] = asyncio.create_task(cleanup_loop())
     asyncio.create_task(get_flat_id_cached())
 
 
 async def on_stop(app):
-    for name in ("bg", "plog", "intercom", "mqtt"):
+    for name in ("bg", "plog", "intercom", "mqtt", "cleanup"):
         t = app.get(name)
         if t and not t.done():
             t.cancel()
@@ -1559,5 +1734,5 @@ app.on_startup.append(on_start)
 app.on_cleanup.append(on_stop)
 
 if __name__ == "__main__":
-    log.info("Starting Lanta Camera Proxy v2.1.4 on port %d", PORT)
+    log.info("Starting Lanta Camera Proxy v2.2.0 on port %d", PORT)
     web.run_app(app, host="0.0.0.0", port=PORT)
