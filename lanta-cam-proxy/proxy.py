@@ -1283,6 +1283,13 @@ async def publish_switches():
     root = f"lanta/{flat}"
     s = door_state.get("settings") or {}
     await mqtt_publish(f"{root}/switch/guest_access/state", "ON" if _guest_active(s) else "OFF", retain=True)
+    auto = str(s.get("autoOpen") or "")
+    dt = parse_dt(auto)
+    await mqtt_publish(
+        f"{root}/switch/guest_access/attributes",
+        json.dumps({"auto_open": auto, "auto_open_until": dt.isoformat() if dt else ""}, ensure_ascii=False),
+        retain=True,
+    )
     await mqtt_publish(f"{root}/switch/cms/state", "ON" if s.get("CMS") == "t" else "OFF", retain=True)
     await mqtt_publish(f"{root}/switch/voip/state", "ON" if s.get("VoIP") == "t" else "OFF", retain=True)
     await mqtt_publish(f"{root}/switch/allow_door_code/state", "ON" if s.get("allowDoorCode") == "t" else "OFF", retain=True)
@@ -1315,7 +1322,7 @@ async def publish_discovery(client, flat: str):
         "identifiers": [uid],
         "name": "Домофон LanTa",
         "manufacturer": "LanTa (SmartYard)",
-        "model": "Domophone Proxy v2.1.3",
+        "model": "Domophone Proxy v2.1.4",
     }
 
     def sw(name, entity, icon):
@@ -1367,6 +1374,7 @@ async def publish_discovery(client, flat: str):
             "topic": f"{root}/camera/last_frame",
         },
     }
+    configs[f"homeassistant/switch/{uid}/guest_access/config"]["json_attributes_topic"] = f"{root}/switch/guest_access/attributes"
     for topic, cfg in configs.items():
         await client.publish(topic, json.dumps(cfg, ensure_ascii=False), qos=1, retain=True)
     log.info("MQTT discovery published (%s entities) for flat %s", len(configs), flat)
@@ -1551,5 +1559,5 @@ app.on_startup.append(on_start)
 app.on_cleanup.append(on_stop)
 
 if __name__ == "__main__":
-    log.info("Starting Lanta Camera Proxy v2.1.3 on port %d", PORT)
+    log.info("Starting Lanta Camera Proxy v2.1.4 on port %d", PORT)
     web.run_app(app, host="0.0.0.0", port=PORT)
