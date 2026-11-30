@@ -1,4 +1,4 @@
-import asyncio, html, json, logging, os, re, socket, ssl, time, uuid
+import asyncio, html, json, logging, os, re, shutil, socket, ssl, time, uuid
 from collections import deque
 import aiohttp
 import aiomqtt
@@ -93,7 +93,11 @@ MSK = timezone(timedelta(hours=3))
 PEOPLE_FILE = "/data/lanta_people.json"
 FACES_IMG_DIR = "/data/faces_img"
 os.makedirs(FACES_IMG_DIR, exist_ok=True)
+UNKNOWN_FACES_FILE = "/data/unknown_faces.json"
+UNKNOWN_IMG_DIR = "/data/unknown_img"
+os.makedirs(UNKNOWN_IMG_DIR, exist_ok=True)
 people = {"faces": {}, "keys": {}, "phones": {}}
+unknown_faces = {}   # faceId -> {face_id, uuid, date, door, img}
 
 
 def load_people() -> dict:
@@ -118,7 +122,31 @@ def save_people():
         log.warning("people write error: %s", e)
 
 
+def load_unknown_faces() -> dict:
+    if os.path.exists(UNKNOWN_FACES_FILE):
+        try:
+            with open(UNKNOWN_FACES_FILE, "r", encoding="utf-8") as f:
+                d = json.load(f)
+            if isinstance(d, dict):
+                for k, v in d.items():
+                    if isinstance(v, dict):
+                        unknown_faces[str(k)] = v
+        except Exception as e:
+            log.warning("unknown faces read error: %s", e)
+    return unknown_faces
+
+
+def save_unknown_faces():
+    os.makedirs("/data", exist_ok=True)
+    try:
+        with open(UNKNOWN_FACES_FILE, "w", encoding="utf-8") as f:
+            json.dump(unknown_faces, f, indent=2, ensure_ascii=False)
+    except Exception as e:
+        log.warning("unknown faces write error: %s", e)
+
+
 load_people()
+load_unknown_faces()
 
 # ---------------------------------------------------------------------------
 # Глобальное состояние домофона / MQTT
@@ -728,6 +756,52 @@ async def load_faces() -> dict:
     return out
 
 
+def _unknown_img_path(fid: str) -> str:
+    return os.path.join(UNKNOWN_IMG_DIR, f"{fid}.jpg")
+
+
+async def save_unknown_face(ev, face_id: str):
+    """Сохраняет неизвестное лицо (событие 5) в очередь + кадр на диск."""
+    if not face_id:
+        return
+    preview_url = ev.get("preview") or ""
+    img_bytes = b""
+    if preview_url:
+        try:
+            url = preview_url if preview_url.startswith("http") else f"{API_BASE}{preview_url}"
+            s = await http_sess()
+            async with s.get(url, timeout=aiohttp.ClientTimeout(total=15)) as r:
+                if r.status == 200:
+                    img_bytes = await r.read()
+        except Exception as e:
+            log.warning("unknown face preview download failed: %s", e)
+
+    entry = {
+        "face_id": face_id,
+        "uuid": str(ev.get("uuid") or ""),
+        "date": ev.get("date") or "",
+        "door": ev.get("mechanizmaDescription") or str(ev.get("objectId") or ""),
+        "img": f"{face_id}.jpg",
+    }
+    unknown_faces[face_id] = entry
+    # держим не более 25 карточек, удаляя самые старые
+    while len(unknown_faces) > 25:
+        oldest = next(iter(unknown_faces))
+        del unknown_faces[oldest]
+        try:
+            os.remove(_unknown_img_path(oldest))
+        except Exception:
+            pass
+
+    if img_bytes:
+        try:
+            await asyncio.to_thread(_write_file, _unknown_img_path(face_id), img_bytes)
+        except Exception as e:
+            log.warning("unknown face image save failed: %s", e)
+
+    await asyncio.to_thread(save_unknown_faces)
+
+
 def _collect_keys_from(events, keys):
     for ev in events:
         if str(ev.get("event")) == "3":
@@ -777,8 +851,30 @@ async def people_page(request):
         '<h3>LanTa Proxy | Имена людей</h3>',
         '<p><a href="/auth">/auth</a> | <a href="/cameras">/cameras</a> | <a href="/door_events">/door_events</a></p>',
         f'<p style="background:#eef;padding:8px">{esc(msg)}</p>' if msg else "",
-        '<form method="post" action="/people/save">',
     ]
+    # Блок неопознанных лиц
+    parts.append('<h4>Новые / неопознанные лица</h4>')
+    if unknown_faces:
+        for fid, uf in sorted(unknown_faces.items(), key=lambda x: x[1].get("date", ""), reverse=True):
+            uf_date = uf.get("date", "")
+            uf_door = _door_slug(uf.get("door", ""), "")
+            uf_uuid = uf.get("uuid", "")
+            parts.append('<div style="border:1px solid #ccc;border-radius:6px;padding:10px;margin:8px 0">')
+            parts.append(f'<img src="/unknown_img/{esc(fid)}" width="72" height="72" style="object-fit:cover;vertical-align:middle">')
+            parts.append('<div style="display:inline-block;vertical-align:middle;margin-left:10px">')
+            parts.append(f'<b>faceId {esc(fid)}</b><br><small>{esc(uf_date)} · {esc(uf_door)}</small>')
+            parts.append('</div>')
+            parts.append('<form method="post" action="/people/add_face" style="margin-top:8px">')
+            parts.append(f'<input type="hidden" name="face_id" value="{esc(fid)}">')
+            parts.append(f'<input type="hidden" name="uuid" value="{esc(uf_uuid)}">')
+            parts.append('<input name="name" placeholder="Имя человека"> ')
+            parts.append('<button type="submit">Добавить</button> ')
+            parts.append(f'<a href="/people/hide_face?face_id={esc(fid)}" style="color:#888;text-decoration:none">Скрыть</a>')
+            parts.append('</form>')
+            parts.append('</div>')
+    else:
+        parts.append('<p><i>Неопознанных лиц нет.</i></p>')
+    parts.append('<form method="post" action="/people/save">')
     parts.append('<h4>Лица (распознавание)</h4>')
     if faces:
         parts.append('<table cellpadding="4">')
@@ -812,6 +908,9 @@ async def people_page(request):
             parts.append(f'<div>Телефон <b>{esc(p)}</b>: <input name="phone_{esc(p)}" value="{esc(name)}" placeholder="Имя"></div>')
     else:
         parts.append('<p><i>Телефоны не найдены (getSettingsList → roommates).</i></p>')
+    parts.append('<h4>Добавить вручную (ключ / телефон)</h4>')
+    parts.append('<div>RFID-ключ: <input name="addkey_id" placeholder="0000006E12CD98"> — имя <input name="addkey_name" placeholder="Имя"></div>')
+    parts.append('<div>Телефон: <input name="addphone_id" placeholder="79001234567"> — имя <input name="addphone_name" placeholder="Имя"></div>')
     parts.append('<p><button type="submit">Сохранить имена</button></p></form>')
     parts.append('</body>')
     return web.Response(text="\n".join(parts), content_type="text/html")
@@ -819,6 +918,23 @@ async def people_page(request):
 
 async def people_save(request):
     data = await request.post()
+
+    def _val(k):
+        v = data.get(k)
+        if isinstance(v, (list, tuple)):
+            v = v[0] if v else ""
+        return str(v).strip()
+
+    # ручное добавление ключа / телефона
+    ak_id = _val("addkey_id")
+    ak_name = _val("addkey_name")
+    if ak_id and ak_name:
+        people.setdefault("keys", {})[ak_id] = ak_name
+    ap_id = norm_phone(_val("addphone_id"))
+    ap_name = _val("addphone_name")
+    if ap_id and ap_name:
+        people.setdefault("phones", {})[ap_id] = ap_name
+
     for k, v in data.items():
         if isinstance(v, (list, tuple)):
             v = v[0] if v else ""
@@ -876,6 +992,91 @@ async def face_img(request):
     except Exception as e:
         log.warning("face_img %s error: %s", fid, e)
         return web.Response(status=502, text="fetch error")
+
+
+async def unknown_img(request):
+    fid = request.match_info["face_id"]
+    path = _unknown_img_path(fid)
+    if os.path.exists(path) and os.path.getsize(path) > 0:
+        try:
+            with open(path, "rb") as f:
+                return web.Response(body=f.read(), content_type="image/jpeg")
+        except Exception as e:
+            log.warning("unknown_img read %s error: %s", fid, e)
+    return web.Response(status=404, text="not found")
+
+
+async def people_add_face(request):
+    data = await request.post()
+
+    def _val(k):
+        v = data.get(k)
+        if isinstance(v, (list, tuple)):
+            v = v[0] if v else ""
+        return str(v).strip()
+
+    face_id = _val("face_id")
+    uuid_val = _val("uuid")
+    name = _val("name")
+    if not name:
+        raise web.HTTPFound("/people?msg=Укажите_имя")
+    if not face_id:
+        raise web.HTTPFound("/people?msg=Нет_faceId")
+
+    # 1) привязка события в облачном FRS — забираем присвоенный сервером faceId
+    new_face_id = face_id
+    if uuid_val:
+        try:
+            st, d = await asyncio.wait_for(
+                api_post("/api/frs/like", {"event": uuid_val, "comment": name}),
+                timeout=12,
+            )
+            if st == 200 and isinstance(d, dict) and isinstance(d.get("data"), dict):
+                fid = d["data"].get("faceId")
+                if fid:
+                    new_face_id = str(fid)
+                    log.info("frs/like: %s -> faceId=%s (uuid=%s)", name, new_face_id, uuid_val)
+            else:
+                log.warning("frs/like вернул статус %s для uuid=%s", st, uuid_val)
+        except Exception as e:
+            log.warning("frs/like ошибка для uuid=%s: %s", uuid_val, e)
+
+    # 2) сохраняем в базу имён под присвоенным faceId
+    people.setdefault("faces", {})[new_face_id] = name
+    save_people()
+
+    # 3) переносим кадр из unknown_img в faces_img
+    src = _unknown_img_path(face_id)
+    dst = local_face_path(new_face_id)
+    if os.path.exists(src) and os.path.getsize(src) > 0:
+        try:
+            await asyncio.to_thread(shutil.copyfile, src, dst)
+        except Exception as e:
+            log.warning("face image copy failed: %s", e)
+
+    # 4) удаляем обработанную запись из очереди неопознанных
+    unknown_faces.pop(face_id, None)
+    if face_id != new_face_id:
+        unknown_faces.pop(new_face_id, None)
+    try:
+        os.remove(src)
+    except Exception:
+        pass
+    await asyncio.to_thread(save_unknown_faces)
+
+    raise web.HTTPFound(f"/people?msg=Добавлен_{name}_faceId_{new_face_id}")
+
+
+async def people_hide_face(request):
+    fid = request.query.get("face_id", "")
+    if fid:
+        unknown_faces.pop(fid, None)
+        try:
+            os.remove(_unknown_img_path(fid))
+        except Exception:
+            pass
+        await asyncio.to_thread(save_unknown_faces)
+    raise web.HTTPFound("/people?msg=Скрыто")
 
 
 # ---------------------------------------------------------------------------
@@ -1514,7 +1715,9 @@ async def process_events(all_events, new_events):
             person = people.get("faces", {}).get(face_id, "")
             is_known = bool(person)
             if not is_known:
-                # незнакомое лицо без связи с кодом/звонком — не триггерим (анти-спам)
+                # незнакомое лицо без связи с кодом/звонком — не триггерим (анти-спам),
+                # но сохраняем в очередь неопознанных для /people
+                await save_unknown_face(ev, face_id)
                 continue
         elif code == "3":
             key = str(dx.get("key") or ev.get("detail") or "")
@@ -1699,7 +1902,7 @@ async def publish_discovery(client, flat: str):
         "identifiers": [uid],
         "name": "Домофон LanTa",
         "manufacturer": "LanTa (SmartYard)",
-        "model": "Domophone Proxy v2.2.3",
+        "model": "Domophone Proxy v2.3.0",
     }
 
     def sw(name, entity, icon):
@@ -1932,6 +2135,9 @@ app.add_routes([
     web.get("/people", people_page),
     web.post("/people/save", people_save),
     web.get("/face_img/{face_id}", face_img),
+    web.get("/unknown_img/{face_id}", unknown_img),
+    web.post("/people/add_face", people_add_face),
+    web.get("/people/hide_face", people_hide_face),
     web.get("/door_events", door_events),
     web.get("/event_preview", event_preview),
 ])
@@ -1939,5 +2145,5 @@ app.on_startup.append(on_start)
 app.on_cleanup.append(on_stop)
 
 if __name__ == "__main__":
-    log.info("Starting Lanta Camera Proxy v2.2.3 on port %d", PORT)
+    log.info("Starting Lanta Camera Proxy v2.3.0 on port %d", PORT)
     web.run_app(app, host="0.0.0.0", port=PORT)

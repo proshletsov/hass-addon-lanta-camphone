@@ -1,7 +1,7 @@
-# Lanta Camera Proxy v2.2.3 — Установка и настройка
+# Lanta Camera Proxy v2.3.0 — Установка и настройка
 
 Надстройка Home Assistant для камер и домофонов провайдера **ЛанТа** (`mobile.lanta-net.ru`).
-Версия **2.2.3** добавляет интеграцию домофона через **MQTT Auto-Discovery**: устройство
+Версия **2.3.0** добавляет интеграцию домофона через **MQTT Auto-Discovery**: устройство
 «Домофон LanTa» появляется в Home Assistant автоматически, без правки `configuration.yaml`.
 
 ---
