@@ -410,6 +410,8 @@ def extract_cams(node, prefix="", out=None):
                 "title": f"{prefix} {nm}".strip(),
                 "video": vid,
                 "preview": prv,
+                "cam_url": u_clean,
+                "cam_token": cam_tok,
             })
         else:
             grp = node.get("groupName") or node.get("name") or ""
@@ -458,6 +460,8 @@ async def refresh_cameras():
                 "title": it["title"],
                 "link_video": it["video"],
                 "preview_url": it["preview"],
+                "cam_url": it.get("cam_url", ""),
+                "cam_token": it.get("cam_token", ""),
             }
         cameras = new_cams
         last_refresh = time.time()
@@ -486,7 +490,7 @@ async def auth_ui(request):
         '<!doctype html><meta charset="utf-8"><title>LanTa Auth</title>',
         '<body style="font-family:sans-serif;max-width:520px;margin:30px auto">',
         f"<h3>LanTa Proxy | Токен: {tok_ok} | Камер: {len(cameras)}</h3>",
-        '<p><a href="/cameras">/cameras</a> | <a href="/go2rtc.yaml">/go2rtc.yaml</a> | <a href="/people">/people</a> | <a href="/door_events">/door_events</a> | <a href="/debug_api">/debug_api</a></p>',
+        '<p><a href="/cameras">/cameras</a> | <a href="/go2rtc.yaml">/go2rtc.yaml</a> | <a href="/people">/people</a> | <a href="/archive">/archive</a> | <a href="/door_events">/door_events</a> | <a href="/debug_api">/debug_api</a></p>',
         f'<p style="background:#eef;padding:8px">{msg}</p>' if msg else "",
         "<hr><h4>Способ 1: Вход по звонку</h4>",
         '<form method="post" action="/auth/req">',
@@ -665,6 +669,200 @@ async def proxy_ts(request):
 async def force_ref(request):
     await refresh_cameras()
     return web.json_response({"ok": True, "cameras": len(cameras)})
+
+
+# ---------------------------------------------------------------------------
+# DVR-архив (Flussonic) — выгрузка MP4-отрезков
+# ---------------------------------------------------------------------------
+async def download_dvr_clip(cam_id, start_ts: int, duration_sec: int, out_path: str) -> bool:
+    """Собирает MP4-клип из облачного DVR. Возвращает True при успехе."""
+    cid = int(cam_id)
+    cam = cameras.get(cid)
+    if not cam:
+        return False
+    token = cam.get("cam_token") or ""
+    # токен: <h1>-<h2>-<ts_from>-<ts_to>; если до ts_to < 180 с — обновляем камеры
+    if token:
+        parts = token.split("-")
+        if len(parts) >= 4:
+            try:
+                ts_to = int(parts[-1])
+                if ts_to - time.time() < 180:
+                    await refresh_cameras()
+                    cam = cameras.get(cid)
+                    if not cam:
+                        return False
+                    token = cam.get("cam_token") or ""
+            except (ValueError, IndexError):
+                pass
+    base_url = cam.get("cam_url") or ""
+    if not base_url or not token:
+        return False
+    m3u8_url = f"{base_url}/archive-{int(start_ts)}-{int(duration_sec)}.m3u8?token={token}"
+    cmd = [FFMPEG, "-y", "-hide_banner", "-loglevel", "error",
+           "-i", m3u8_url, "-c", "copy", "-movflags", "+faststart", out_path]
+    proc = None
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+        await asyncio.wait_for(proc.communicate(), timeout=40)
+    except asyncio.TimeoutError:
+        log.warning("dvr clip ffmpeg timeout: %s", m3u8_url)
+        if proc is not None and proc.returncode is None:
+            try:
+                proc.kill()
+                await proc.wait()
+            except Exception:
+                pass
+        return False
+    except Exception as e:
+        log.warning("dvr clip ffmpeg error: %s", e)
+        return False
+    if proc is not None and proc.returncode != 0:
+        log.warning("dvr clip ffmpeg exit code %s: %s", proc.returncode, m3u8_url)
+        return False
+    return os.path.exists(out_path) and os.path.getsize(out_path) > 0
+
+
+def _parse_local_start(s):
+    """datetime-local в MSK -> Unix timestamp."""
+    if not s:
+        return None
+    try:
+        dt = datetime.strptime(str(s), "%Y-%m-%dT%H:%M").replace(tzinfo=MSK)
+        return int(dt.timestamp())
+    except Exception:
+        return None
+
+
+async def archive_page(request):
+    cam_options = []
+    for cid in sorted(cameras.keys()):
+        cam = cameras[cid]
+        cam_options.append(f'<option value="{cid}">{esc(cid)} — {esc(cam.get("title", ""))}</option>')
+    default_start = (datetime.now(MSK) - timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M")
+    msg = request.query.get("msg", "")
+    parts = [
+        '<!doctype html><meta charset="utf-8"><title>LanTa Архив</title>',
+        '<body style="font-family:sans-serif;max-width:720px;margin:30px auto">',
+        '<h3>LanTa Proxy | DVR-архив</h3>',
+        '<p><a href="/auth">/auth</a> | <a href="/people">/people</a> | <a href="/cameras">/cameras</a></p>',
+        f'<p style="background:#eef;padding:8px">{esc(msg)}</p>' if msg else "",
+        '<form method="post" action="/archive/download">',
+        'Камера: <select name="cam">' + "".join(cam_options) + '</select><br><br>',
+        f'Начало (МСК): <input type="datetime-local" name="start" value="{default_start}"><br><br>',
+        'Длительность (5–300 с): <input type="number" name="duration" value="30" min="5" max="300"><br><br>',
+        '<button type="submit" formaction="/archive/download">Скачать MP4</button> ',
+        '<button type="submit" formaction="/archive/save">Сохранить в архив HA</button>',
+        '</form>',
+        '</body>',
+    ]
+    return web.Response(text="\n".join(parts), content_type="text/html")
+
+
+async def _archive_form_params(request):
+    data = await request.post()
+
+    def _v(k):
+        v = data.get(k)
+        if isinstance(v, (list, tuple)):
+            v = v[0] if v else ""
+        return str(v).strip()
+
+    cam_id = int(_v("cam") or 0)
+    duration = int(_v("duration") or 30)
+    duration = max(5, min(300, duration))
+    start_ts = _parse_local_start(_v("start"))
+    return cam_id, start_ts, duration
+
+
+async def archive_download(request):
+    cam_id, start_ts, duration = await _archive_form_params(request)
+    if cam_id <= 0 or start_ts is None:
+        raise web.HTTPFound("/archive?msg=Ошибка_параметров")
+    out_path = f"/tmp/lanta_dvr_{cam_id}_{int(time.time())}.mp4"
+    ok = await download_dvr_clip(cam_id, start_ts, duration, out_path)
+    if not ok:
+        try:
+            os.remove(out_path)
+        except Exception:
+            pass
+        raise web.HTTPFound("/archive?msg=Не_удалось_собрать_клип")
+    try:
+        with open(out_path, "rb") as f:
+            body = f.read()
+    except Exception as e:
+        log.warning("archive download read failed: %s", e)
+        body = b""
+    try:
+        os.remove(out_path)
+    except Exception:
+        pass
+    filename = f"lanta_cam{cam_id}_{datetime.fromtimestamp(start_ts, MSK).strftime('%Y-%m-%d_%H-%M-%S')}.mp4"
+    return web.Response(
+        body=body,
+        content_type="video/mp4",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+async def archive_save(request):
+    cam_id, start_ts, duration = await _archive_form_params(request)
+    if cam_id <= 0 or start_ts is None:
+        raise web.HTTPFound("/archive?msg=Ошибка_параметров")
+    base = _archive_base()
+    dt = datetime.fromtimestamp(start_ts, MSK)
+    dirpath = os.path.join(base, "videos", f"{dt.year:04d}", f"{dt.month:02d}", f"{dt.day:02d}")
+    os.makedirs(dirpath, exist_ok=True)
+    out_path = os.path.join(dirpath, f"{dt.strftime('%H-%M-%S')}_cam_{cam_id}_dvr.mp4")
+    ok = await download_dvr_clip(cam_id, start_ts, duration, out_path)
+    if not ok:
+        try:
+            os.remove(out_path)
+        except Exception:
+            pass
+        raise web.HTTPFound("/archive?msg=Не_удалось_собрать_клип")
+    raise web.HTTPFound(f"/archive?msg=Сохранено_{out_path}")
+
+
+async def dvr_clip(request):
+    cam_id = int(request.query.get("cam", "0") or 0)
+    start = int(request.query.get("start", "0") or 0)
+    duration = int(request.query.get("duration", "15") or 15)
+    save_archive = request.query.get("save_archive", "0") == "1"
+    duration = max(1, min(600, duration))
+    if cam_id <= 0 or start <= 0:
+        return web.Response(status=400, text="bad params")
+    out_path = f"/tmp/lanta_dvr_{cam_id}_{int(time.time())}.mp4"
+    ok = await download_dvr_clip(cam_id, start, duration, out_path)
+    if not ok:
+        try:
+            os.remove(out_path)
+        except Exception:
+            pass
+        return web.Response(status=404, text="clip failed")
+    try:
+        with open(out_path, "rb") as f:
+            body = f.read()
+    except Exception as e:
+        log.warning("dvr_clip read failed: %s", e)
+        body = b""
+    finally:
+        try:
+            os.remove(out_path)
+        except Exception:
+            pass
+    if save_archive:
+        try:
+            base = _archive_base()
+            dt = datetime.fromtimestamp(start, MSK)
+            dirpath = os.path.join(base, "videos", f"{dt.year:04d}", f"{dt.month:02d}", f"{dt.day:02d}")
+            os.makedirs(dirpath, exist_ok=True)
+            ap = os.path.join(dirpath, f"{dt.strftime('%H-%M-%S')}_cam_{cam_id}_dvr.mp4")
+            await asyncio.to_thread(_write_file, ap, body)
+        except Exception as e:
+            log.warning("dvr clip archive save failed: %s", e)
+    return web.Response(body=body, content_type="video/mp4")
 
 
 # ---------------------------------------------------------------------------
@@ -849,7 +1047,7 @@ async def people_page(request):
         '<!doctype html><meta charset="utf-8"><title>LanTa Люди</title>',
         '<body style="font-family:sans-serif;max-width:720px;margin:30px auto">',
         '<h3>LanTa Proxy | Имена людей</h3>',
-        '<p><a href="/auth">/auth</a> | <a href="/cameras">/cameras</a> | <a href="/door_events">/door_events</a></p>',
+        '<p><a href="/auth">/auth</a> | <a href="/cameras">/cameras</a> | <a href="/archive">/archive</a> | <a href="/door_events">/door_events</a></p>',
         f'<p style="background:#eef;padding:8px">{esc(msg)}</p>' if msg else "",
     ]
     # Блок неопознанных лиц
@@ -1873,6 +2071,7 @@ async def publish_switches():
     await mqtt_publish(f"{root}/switch/cms/state", "ON" if s.get("CMS") == "t" else "OFF", retain=True)
     await mqtt_publish(f"{root}/switch/voip/state", "ON" if s.get("VoIP") == "t" else "OFF", retain=True)
     await mqtt_publish(f"{root}/switch/allow_door_code/state", "ON" if s.get("allowDoorCode") == "t" else "OFF", retain=True)
+    await mqtt_publish(f"{root}/switch/white_rabbit/state", "OFF" if str(s.get("whiteRabbit") or "0") == "0" else "ON", retain=True)
     tok_ok = token_status.get("valid") is not False and bool(state.get("token"))
     await mqtt_publish(f"{root}/binary_sensor/token/state", "OFF" if tok_ok else "ON", retain=True)
 
@@ -1902,7 +2101,7 @@ async def publish_discovery(client, flat: str):
         "identifiers": [uid],
         "name": "Домофон LanTa",
         "manufacturer": "LanTa (SmartYard)",
-        "model": "Domophone Proxy v2.3.0",
+        "model": "Domophone Proxy v2.4.0",
     }
 
     def sw(name, entity, icon):
@@ -1935,6 +2134,7 @@ async def publish_discovery(client, flat: str):
         f"homeassistant/switch/{uid}/cms/config": sw("Трубка в квартире (КМС)", "cms", "mdi:phone-classic"),
         f"homeassistant/switch/{uid}/voip/config": sw("Видеозвонки в приложение", "voip", "mdi:video"),
         f"homeassistant/switch/{uid}/allow_door_code/config": sw("Вход по коду", "allow_door_code", "mdi:numeric"),
+        f"homeassistant/switch/{uid}/white_rabbit/config": sw("Белый кролик — автооткрытие калитки", "white_rabbit", "mdi:rabbit"),
         f"homeassistant/sensor/{uid}/last_event/config": {
             "name": "Последнее событие домофона",
             "unique_id": f"{uid}_last_event",
@@ -1984,6 +2184,9 @@ async def handle_command(topic: str, payload):
         await poll_intercom()
     elif topic.endswith("/switch/allow_door_code/set"):
         await set_intercom("allowDoorCode", "t" if on else "f")
+        await poll_intercom()
+    elif topic.endswith("/switch/white_rabbit/set"):
+        await set_intercom("whiteRabbit", "3" if on else "0")
         await poll_intercom()
 
 
@@ -2138,6 +2341,10 @@ app.add_routes([
     web.get("/unknown_img/{face_id}", unknown_img),
     web.post("/people/add_face", people_add_face),
     web.get("/people/hide_face", people_hide_face),
+    web.get("/archive", archive_page),
+    web.post("/archive/download", archive_download),
+    web.post("/archive/save", archive_save),
+    web.get("/dvr_clip", dvr_clip),
     web.get("/door_events", door_events),
     web.get("/event_preview", event_preview),
 ])
@@ -2145,5 +2352,5 @@ app.on_startup.append(on_start)
 app.on_cleanup.append(on_stop)
 
 if __name__ == "__main__":
-    log.info("Starting Lanta Camera Proxy v2.3.0 on port %d", PORT)
+    log.info("Starting Lanta Camera Proxy v2.4.0 on port %d", PORT)
     web.run_app(app, host="0.0.0.0", port=PORT)
