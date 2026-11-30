@@ -164,6 +164,8 @@ flat_id_cache = ""
 mqtt_client = None
 mqtt_out = asyncio.Queue()
 last_seen = {}            # person -> {"ts": epoch, "objectId": str}
+last_known_door = {}      # objectId -> timestamp последнего прохода СВОЕГО (is_known=True)
+last_unknown_door = {}    # objectId -> timestamp последнего НЕИЗВЕСТНОГО лица на этой двери
 token_status = {"valid": None, "reason": ""}
 _plog_initialized = False
 _mqtt_states_inited = False
@@ -994,10 +996,10 @@ def _unknown_img_path(fid: str) -> str:
     return os.path.join(UNKNOWN_IMG_DIR, f"{fid}.jpg")
 
 
-async def save_unknown_face(ev, face_id: str):
-    """Сохраняет неизвестное лицо (событие 5) в очередь + кадр на диск."""
+async def save_unknown_face(ev, face_id: str) -> bytes:
+    """Сохраняет неизвестное лицо (событие 5) в очередь + кадр на диск. Возвращает img_bytes."""
     if not face_id:
-        return
+        return b""
     preview_url = ev.get("preview") or ""
     img_bytes = b""
     if preview_url:
@@ -1034,6 +1036,7 @@ async def save_unknown_face(ev, face_id: str):
             log.warning("unknown face image save failed: %s", e)
 
     await asyncio.to_thread(save_unknown_faces)
+    return img_bytes
 
 
 def _collect_keys_from(events, keys):
@@ -1278,6 +1281,19 @@ async def people_add_face(request):
     # 2) сохраняем в базу имён под присвоенным faceId
     people.setdefault("faces", {})[new_face_id] = name
     save_people()
+
+    # 2б) мгновенно переименовываем карточку в HA (без нового uuid, чтобы не было повторного пуша)
+    old_labels = {f"Неизвестный ({face_id})", f"Неизвестный ({new_face_id})"}
+    for entry in recent_events:
+        if entry.get("who") in old_labels:
+            entry["who"] = name
+    last_ev = door_state.get("last_event")
+    if last_ev and last_ev.get("face_id") in (face_id, new_face_id):
+        last_ev["person"] = name
+        last_ev["is_known"] = True
+        last_ev["face_id"] = new_face_id
+        last_ev["recent_events"] = list(recent_events)
+    await publish_sensor_state()
 
     # 3) переносим кадр из unknown_img в faces_img
     src = _unknown_img_path(face_id)
@@ -1556,6 +1572,8 @@ def _door_slug(door: str, obj_id: str = "") -> str:
 def _who_label(person, is_known, code) -> str:
     if person and is_known:
         return person
+    if code == "5" and not is_known:
+        return person or "Неизвестный"
     if code == "6":
         return "По коду"
     if code in ("1", "2"):
@@ -1716,6 +1734,14 @@ def _load_recent_from_log_sync() -> list:
             code = str(rec.get("event_code") or "")
             if code not in EVENT_TYPES:
                 continue
+            person = str(rec.get("person") or "")
+            is_known = bool(rec.get("is_known"))
+            # если неизвестное лицо уже добавлено в people["faces"] — подставляем актуальное имя
+            if code == "5" and not is_known:
+                fid = str(rec.get("detail") or "")
+                if fid and fid in people.get("faces", {}):
+                    person = people["faces"][fid]
+                    is_known = True
             u = str(rec.get("uuid") or "")
             if u and u in seen:
                 continue
@@ -1723,9 +1749,7 @@ def _load_recent_from_log_sync() -> list:
                 seen.add(u)
             entries.append(_make_recent_entry(
                 _fmt_dt(rec.get("timestamp") or ""),
-                code,
-                str(rec.get("person") or ""),
-                bool(rec.get("is_known")),
+                code, person, is_known,
                 str(rec.get("door") or ""),
                 str(rec.get("objectId") or ""),
             ))
@@ -1746,6 +1770,8 @@ def _collect_recent_from_events(events) -> list:
         dx = _detailx(ev)
         obj = str(ev.get("objectId") or "")
         u = str(ev.get("uuid") or "")
+        dt = parse_dt(ev.get("date"))
+        ts = dt.timestamp() if dt else time.time()
         person = ""
         is_known = False
         who_key = ""
@@ -1754,7 +1780,10 @@ def _collect_recent_from_events(events) -> list:
             person = people.get("faces", {}).get(fid, "")
             is_known = bool(person)
             if not is_known:
-                continue  # неизвестное лицо — анти-спам
+                # попутчик: рядом (±20с) на той же двери был СВОЙ — пропускаем
+                if _known_nearby(obj, ts, events, events):
+                    continue
+                person = f"Неизвестный ({fid})" if fid else "Неизвестный"
             who_key = f"face:{fid}"
         elif code == "3":
             key = str(dx.get("key") or ev.get("detail") or "")
@@ -1775,8 +1804,6 @@ def _collect_recent_from_events(events) -> list:
 
         if u and u in seen_uuid:
             continue
-        dt = parse_dt(ev.get("date"))
-        ts = dt.timestamp() if dt else time.time()
         dk = (obj, who_key)
         if dk in last_door and (ts - last_door[dk]) < 35:
             continue  # дубликат склейки на одной двери
@@ -1825,7 +1852,7 @@ async def init_recent_events():
         await publish_sensor_state()
 
 
-async def finalize_event(ev, code, person, is_known, is_dup, face_id, key, phone, preview_url, dx):
+async def finalize_event(ev, code, person, is_known, is_dup, face_id, key, phone, preview_url, dx, preloaded_bytes=b""):
     obj_id = str(ev.get("objectId") or "")
     door = ev.get("mechanizmaDescription") or obj_id
     date_str = ev.get("date") or ""
@@ -1850,7 +1877,9 @@ async def finalize_event(ev, code, person, is_known, is_dup, face_id, key, phone
     matched_cam_id, matched_cam = await _match_door_camera(door, obj_id)
 
     preview_bytes = b""
-    if preview_url:
+    if preloaded_bytes:
+        preview_bytes = preloaded_bytes
+    elif preview_url:
         try:
             url = preview_url if preview_url.startswith("http") else f"{API_BASE}{preview_url}"
             s = await http_sess()
@@ -1862,10 +1891,17 @@ async def finalize_event(ev, code, person, is_known, is_dup, face_id, key, phone
 
     # не удалось скачать живой кадр — подставляем локальное эталонное фото лица
     if not preview_bytes and face_id:
+        src = None
         lp = local_face_path(face_id)
         if os.path.exists(lp) and os.path.getsize(lp) > 0:
+            src = lp
+        else:
+            up = _unknown_img_path(face_id)
+            if os.path.exists(up) and os.path.getsize(up) > 0:
+                src = up
+        if src:
             try:
-                with open(lp, "rb") as f:
+                with open(src, "rb") as f:
                     preview_bytes = f.read()
             except Exception as e:
                 log.warning("local face read %s error: %s", face_id, e)
@@ -1932,6 +1968,31 @@ async def finalize_event(ev, code, person, is_known, is_dup, face_id, key, phone
     log.info("event %s type=%s person=%r dup=%s", event_data["uuid"], event_data["event_type"], person, is_dup)
 
 
+def _known_nearby(obj_id, ev_ts, batch, all_events):
+    """Есть ли проход СВОЕГО (is_known=True) на той же двери в окне ±20с."""
+    if obj_id in last_known_door and abs(ev_ts - last_known_door[obj_id]) <= 20:
+        return True
+    for other in batch:
+        if str(other.get("objectId") or "") != obj_id:
+            continue
+        o_code = str(other.get("event") or "")
+        o_dx = _detailx(other)
+        o_person = ""
+        if o_code == "5":
+            o_person = people.get("faces", {}).get(str(o_dx.get("faceId") or ""), "")
+        elif o_code == "3":
+            o_person = people.get("keys", {}).get(str(o_dx.get("key") or other.get("detail") or ""), "")
+        elif o_code == "6":
+            o_person = match_known_face(other, all_events)
+        if not o_person:
+            continue
+        o_dt = parse_dt(other.get("date"))
+        o_ts = o_dt.timestamp() if o_dt else time.time()
+        if abs(ev_ts - o_ts) <= 20:
+            return True
+    return False
+
+
 async def process_events(all_events, new_events):
     global _fast_poll_until
     for ev in new_events:
@@ -1939,21 +2000,33 @@ async def process_events(all_events, new_events):
         if code not in ("1", "2", "3", "4", "5", "6"):
             continue
         dx = _detailx(ev)
+        obj_id = str(ev.get("objectId") or "")
+        ev_dt = parse_dt(ev.get("date"))
+        ev_ts = ev_dt.timestamp() if ev_dt else time.time()
         person = ""
         is_known = False
         face_id = ""
         key = ""
         phone = ""
+        preloaded = b""
 
         if code == "5":
             face_id = str(dx.get("faceId") or "")
             person = people.get("faces", {}).get(face_id, "")
             is_known = bool(person)
             if not is_known:
-                # незнакомое лицо без связи с кодом/звонком — не триггерим (анти-спам),
-                # но сохраняем в очередь неопознанных для /people
-                await save_unknown_face(ev, face_id)
-                continue
+                # всегда сохраняем лицо + кадр для вкладки /people (и получаем байты без повтора)
+                preloaded = await save_unknown_face(ev, face_id)
+                person = f"Неизвестный ({face_id})" if face_id else "Неизвестный"
+                # защита от попутчиков: свой прошёл на этой двери ±20с -> только в архив
+                if _known_nearby(obj_id, ev_ts, new_events, all_events):
+                    door = ev.get("mechanizmaDescription") or obj_id
+                    matched_cid, _ = await _match_door_camera(door, obj_id)
+                    await save_event_archive(
+                        ev_dt, str(ev.get("uuid") or ""), code, EVENT_TYPES.get(code, code),
+                        door, obj_id, matched_cid, person, False, face_id, preloaded,
+                    )
+                    continue
         elif code == "3":
             key = str(dx.get("key") or ev.get("detail") or "")
             person = people.get("keys", {}).get(key, "")
@@ -1979,22 +2052,37 @@ async def process_events(all_events, new_events):
         elif code in ("2", "3", "4", "6"):
             _fast_poll_until = 0.0
 
-        # дедупликация одного прохода (двор 1063 -> подъезд 1059 -> лифт 1061)
-        # применяется ТОЛЬКО к автоматическим проходам по лицу/ключу (3, 5),
-        # чтобы ручные открытия (4, 6) и звонки (1, 2) всегда уведомляли
+        # отметка прохода СВОЕГО (для защиты от попутчиков)
+        if is_known and code in ("3", "5", "6"):
+            last_known_door[obj_id] = ev_ts
+
+        # дедупликация проходов
         is_dup = False
-        now_ts = time.time()
-        if is_known and code in ("3", "5"):
-            prev = last_seen.get(person)
-            if prev and (now_ts - prev.get("ts", 0)) <= DEDUP_WINDOW:
-                is_dup = True
-            last_seen[person] = {"ts": now_ts, "objectId": str(ev.get("objectId") or "")}
+        if code in ("3", "5"):
+            if is_known:
+                prev = last_seen.get(person)
+                if prev and (ev_ts - prev.get("ts", 0)) <= DEDUP_WINDOW:
+                    is_dup = True
+                last_seen[person] = {"ts": ev_ts, "objectId": obj_id}
+            elif code == "5" and not is_known:
+                # 1) один незнакомец через двор->лестницу->лифт (по face_id)
+                fkey = f"face:{face_id}" if face_id else None
+                if fkey:
+                    prev = last_seen.get(fkey)
+                    if prev and (ev_ts - prev.get("ts", 0)) <= DEDUP_WINDOW:
+                        is_dup = True
+                    last_seen[fkey] = {"ts": ev_ts, "objectId": obj_id}
+                # 2) два разных faceId подряд на одной двери (по last_unknown_door, 15 с)
+                if obj_id in last_unknown_door and abs(ev_ts - last_unknown_door[obj_id]) <= 15:
+                    is_dup = True
+                else:
+                    last_unknown_door[obj_id] = ev_ts
 
         preview_url = ev.get("preview") or ""
         if not preview_url:
             preview_url = stitch_preview(ev, all_events)
 
-        await finalize_event(ev, code, person, is_known, is_dup, face_id, key, phone, preview_url, dx)
+        await finalize_event(ev, code, person, is_known, is_dup, face_id, key, phone, preview_url, dx, preloaded_bytes=preloaded)
 
 
 async def poll_plog():
@@ -2174,7 +2262,7 @@ async def publish_discovery(client, flat: str):
         "identifiers": [uid],
         "name": "Домофон LanTa",
         "manufacturer": "LanTa (SmartYard)",
-        "model": "Domophone Proxy v2.5.0",
+        "model": "Domophone Proxy v2.5.1",
     }
 
     def sw(name, entity, icon):
@@ -2452,5 +2540,5 @@ app.on_startup.append(on_start)
 app.on_cleanup.append(on_stop)
 
 if __name__ == "__main__":
-    log.info("Starting Lanta Camera Proxy v2.5.0 on port %d", PORT)
+    log.info("Starting Lanta Camera Proxy v2.5.1 on port %d", PORT)
     web.run_app(app, host="0.0.0.0", port=PORT)
