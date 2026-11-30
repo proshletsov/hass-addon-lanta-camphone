@@ -167,6 +167,7 @@ last_seen = {}            # person -> {"ts": epoch, "objectId": str}
 token_status = {"valid": None, "reason": ""}
 _plog_initialized = False
 _mqtt_states_inited = False
+_fast_poll_until = 0.0          # до этого момента plog опрашивается в быстром режиме (звонок)
 recent_events = deque(maxlen=20)   # компактная история: [{dt, ev, code, who, door}]
 _seen_uuids = deque(maxlen=100)    # защита от повторного добавления одного uuid
 
@@ -748,6 +749,12 @@ async def archive_page(request):
         '<h3>LanTa Proxy | DVR-архив</h3>',
         '<p><a href="/auth">/auth</a> | <a href="/people">/people</a> | <a href="/cameras">/cameras</a></p>',
         f'<p style="background:#eef;padding:8px">{esc(msg)}</p>' if msg else "",
+        '<h4>Открыть дверь</h4>',
+        '<form method="post" action="/open_door" style="margin-bottom:16px">',
+        '<button name="door" value="dvor" type="submit">Открыть: Двор</button> ',
+        '<button name="door" value="lestnica" type="submit">Открыть: Лестница</button> ',
+        '<button name="door" value="lift" type="submit">Открыть: Лифт</button>',
+        '</form>',
         '<form method="post" action="/archive/download">',
         'Камера: <select name="cam">' + "".join(cam_options) + '</select><br><br>',
         f'Начало (МСК): <input type="datetime-local" name="start" value="{default_start}"><br><br>',
@@ -863,6 +870,35 @@ async def dvr_clip(request):
         except Exception as e:
             log.warning("dvr clip archive save failed: %s", e)
     return web.Response(body=body, content_type="video/mp4")
+
+
+async def open_door_http(request):
+    """Открыть дверь: ?door=dvor|lestnica|lift или ?domophoneId=...&doorId=... (JSON); форма -> редирект."""
+    is_form = request.method == "POST" and "application/x-www-form-urlencoded" in (request.headers.get("Content-Type") or "")
+    if request.method == "POST":
+        data = await request.post()
+    else:
+        data = request.query
+
+    def _g(k):
+        v = data.get(k)
+        if isinstance(v, (list, tuple)):
+            v = v[0] if v else ""
+        return str(v).strip()
+
+    dom = _g("domophoneId")
+    alias = _g("door").lower()
+    door_id = int(_g("doorId") or 0)
+    if not dom and alias in DOOR_ALIAS:
+        dom = DOOR_ALIAS[alias]
+    if not dom:
+        if is_form:
+            raise web.HTTPFound("/archive?msg=Нужен_domophoneId_или_door")
+        return web.json_response({"ok": False, "error": "domophoneId or door alias required"}, status=400)
+    ok, msg = await open_door(dom, door_id)
+    if is_form:
+        raise web.HTTPFound(f"/archive?msg={'Дверь_открыта' if ok else 'Ошибка_' + msg}")
+    return web.json_response({"ok": ok, "message": msg, "domophoneId": dom, "doorId": door_id})
 
 
 # ---------------------------------------------------------------------------
@@ -1897,6 +1933,7 @@ async def finalize_event(ev, code, person, is_known, is_dup, face_id, key, phone
 
 
 async def process_events(all_events, new_events):
+    global _fast_poll_until
     for ev in new_events:
         code = str(ev.get("event") or "")
         if code not in ("1", "2", "3", "4", "5", "6"):
@@ -1934,6 +1971,13 @@ async def process_events(all_events, new_events):
             face_id = _best_face_id(ev, all_events)
         elif code in ("1", "2"):
             face_id = _best_face_id(ev, all_events)
+
+        # адаптивный опрос plog: входящий звонок (1) -> быстрый режим 45 с,
+        # ответ/сброс (2) или открытие двери (3/4/6) -> штатный интервал
+        if code == "1":
+            _fast_poll_until = time.time() + 45
+        elif code in ("2", "3", "4", "6"):
+            _fast_poll_until = 0.0
 
         # дедупликация одного прохода (двор 1063 -> подъезд 1059 -> лифт 1061)
         # применяется ТОЛЬКО к автоматическим проходам по лицу/ключу (3, 5),
@@ -2009,7 +2053,10 @@ async def plog_loop():
             await poll_plog()
         except Exception:
             log.exception("plog loop error")
-        await asyncio.sleep(PLOG_POLL_INTERVAL)
+        if _fast_poll_until and time.time() < _fast_poll_until:
+            await asyncio.sleep(2.5)
+        else:
+            await asyncio.sleep(PLOG_POLL_INTERVAL)
 
 
 # ---------------------------------------------------------------------------
@@ -2037,6 +2084,32 @@ async def set_intercom(key: str, val: str) -> bool:
     except Exception as e:
         log.error("set_intercom error: %s", e)
         return False
+
+
+DOOR_ALIAS = {
+    "dvor": "1063",
+    "lestnica": "1059",
+    "lestnitsa": "1059",
+    "lift": "1061",
+}
+
+
+async def open_door(domophone_id, door_id=0):
+    """Открывает дверь домофона. Возвращает (ok, message)."""
+    try:
+        st, d = await api_post(
+            "/api/address/openDoor",
+            {"domophoneId": str(domophone_id), "doorId": int(door_id)},
+        )
+        if st in (200, 204):
+            log.info("open_door domophoneId=%s doorId=%s -> status %s", domophone_id, door_id, st)
+            return True, "ok"
+        msg = f"status {st}"
+        log.warning("open_door domophoneId=%s doorId=%s -> %s", domophone_id, door_id, msg)
+        return False, msg
+    except Exception as e:
+        log.warning("open_door error: %s", e)
+        return False, str(e)
 
 
 async def poll_intercom():
@@ -2101,7 +2174,7 @@ async def publish_discovery(client, flat: str):
         "identifiers": [uid],
         "name": "Домофон LanTa",
         "manufacturer": "LanTa (SmartYard)",
-        "model": "Domophone Proxy v2.4.0",
+        "model": "Domophone Proxy v2.5.0",
     }
 
     def sw(name, entity, icon):
@@ -2129,12 +2202,27 @@ async def publish_discovery(client, flat: str):
             c["icon"] = icon
         return c
 
+    def btn(name, object_id, entity, icon):
+        return {
+            "name": name,
+            "object_id": object_id,
+            "unique_id": f"{uid}_{entity}",
+            "device": dev,
+            "command_topic": f"{root}/button/{entity}/set",
+            "payload_press": "PRESS",
+            "icon": icon,
+        }
+
     configs = {
         f"homeassistant/switch/{uid}/guest_access/config": sw("Гостевой доступ (1 час)", "guest_access", "mdi:account-clock-outline"),
         f"homeassistant/switch/{uid}/cms/config": sw("Трубка в квартире (КМС)", "cms", "mdi:phone-classic"),
         f"homeassistant/switch/{uid}/voip/config": sw("Видеозвонки в приложение", "voip", "mdi:video"),
         f"homeassistant/switch/{uid}/allow_door_code/config": sw("Вход по коду", "allow_door_code", "mdi:numeric"),
         f"homeassistant/switch/{uid}/white_rabbit/config": sw("Белый кролик — автооткрытие калитки", "white_rabbit", "mdi:rabbit"),
+        f"homeassistant/button/{uid}/open_dvor/config": btn("Открыть: Двор", "domofon_lanta_otkryt_dvor", "open_dvor", "mdi:gate-open"),
+        f"homeassistant/button/{uid}/open_lestnitsa/config": btn("Открыть: Лестница", "domofon_lanta_otkryt_lestnitsa", "open_lestnitsa", "mdi:door-open"),
+        f"homeassistant/button/{uid}/open_lift/config": btn("Открыть: Лифт", "domofon_lanta_otkryt_lift", "open_lift", "mdi:elevator-passenger-outline"),
+        f"homeassistant/button/{uid}/open_last/config": btn("Открыть последнюю дверь", "domofon_lanta_otkryt_aktivnuyu_dver", "open_last", "mdi:door"),
         f"homeassistant/sensor/{uid}/last_event/config": {
             "name": "Последнее событие домофона",
             "unique_id": f"{uid}_last_event",
@@ -2188,6 +2276,15 @@ async def handle_command(topic: str, payload):
     elif topic.endswith("/switch/white_rabbit/set"):
         await set_intercom("whiteRabbit", "3" if on else "0")
         await poll_intercom()
+    elif topic.endswith("/button/open_dvor/set"):
+        await open_door("1063", 0)
+    elif topic.endswith("/button/open_lestnitsa/set"):
+        await open_door("1059", 0)
+    elif topic.endswith("/button/open_lift/set"):
+        await open_door("1061", 0)
+    elif topic.endswith("/button/open_last/set"):
+        last_obj = (door_state.get("last_event") or {}).get("objectId") or "1063"
+        await open_door(last_obj, 0)
 
 
 async def mqtt_publisher(client):
@@ -2248,6 +2345,7 @@ async def mqtt_loop():
                         await publish_sensor_state()
                         _mqtt_states_inited = True
                     await client.subscribe("lanta/+/switch/+/set")
+                    await client.subscribe("lanta/+/button/+/set")
                 else:
                     log.warning("flat_id unknown; MQTT discovery postponed")
                 pub = asyncio.create_task(mqtt_publisher(client))
@@ -2345,6 +2443,8 @@ app.add_routes([
     web.post("/archive/download", archive_download),
     web.post("/archive/save", archive_save),
     web.get("/dvr_clip", dvr_clip),
+    web.get("/open_door", open_door_http),
+    web.post("/open_door", open_door_http),
     web.get("/door_events", door_events),
     web.get("/event_preview", event_preview),
 ])
@@ -2352,5 +2452,5 @@ app.on_startup.append(on_start)
 app.on_cleanup.append(on_stop)
 
 if __name__ == "__main__":
-    log.info("Starting Lanta Camera Proxy v2.4.0 on port %d", PORT)
+    log.info("Starting Lanta Camera Proxy v2.5.0 on port %d", PORT)
     web.run_app(app, host="0.0.0.0", port=PORT)

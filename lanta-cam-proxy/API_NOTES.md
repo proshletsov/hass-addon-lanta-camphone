@@ -193,3 +193,72 @@ https://fl4.lanta-io.ru:8443/<stream_id>/index-<unix_start>-<unix_end>.m3u8?toke
 5. **`roommates[].type`** — можно помечать «владельца» в базе телефонов.
 6. **`previewType` целочисленный** (`0`/`2`) — учитывать при парсинге (не сравнивать со
    строкой `"0"`).
+
+---
+
+## 8. Входящие звонки (WebApp / FCM) и открытие двери
+
+> Исследовано по исходникам PWA `mobile.lanta-net.ru` (бандл `/assets/index-*.js`).
+> Результаты без токенов и персональных данных.
+
+### 8.1. Где находится веб-приложение
+
+- Главная страница `lanta-net.ru` содержит блок **WebApp** с QR-кодом `qr_pwa.png`,
+  кнопка ведёт на **`https://mobile.lanta-net.ru`** — это и есть PWA «Умный домофон».
+- Также есть нативные приложения: Apple AppStore (`lnt`, id 6759717181).
+- Технология: Vue SPA, сборка Vite; JS-бандл `assets/index-*.js`, манифест
+  `manifest.webmanifest`, иконки `icons/pwa-192x192.png` и т.п.
+
+### 8.2. API-клиент веб-приложения
+
+- axios-инстанс с `baseURL = "/api"` (тот же хост `mobile.lanta-net.ru`).
+- Все вызовы — `POST` с JSON-телом (или пустым телом), заголовок `Authorization: Bearer <token>`.
+
+Эндпоинты, вызываемые веб-приложением:
+
+| Эндпоинт | Тело | Назначение |
+|----------|------|------------|
+| `address/getAddressList` | пустое | список домов и дверей |
+| `address/getSettingsList` | пустое | настройки квартиры |
+| **`address/openDoor`** | `{"domophoneId": "<id>", "doorId": <n>}` | **открыть дверь** |
+| `user/registerPushToken` | `{"pushToken": "<fcm_token>", "platform": "web"}` | регистрация FCM-токена для push |
+| `user/sendName` | `{"name": "<имя>"}` (объект имени) | отправить имя пользователя |
+| `user/notification` | пустое | настройки уведомлений (ответ: `{"data":{"money":"t","enable":"t"}}`) |
+| `user/ping` | пустое | keepalive (ответ `204`) |
+
+### 8.3. Как приходят входящие звонки (главный вывод)
+
+**В веб-приложении НЕТ SIP / WebRTC / JsSIP / Janus / WebSocket.** Двусторонний
+видеозвонок как в нативном приложении в PWA не реализован.
+
+Механизм такой:
+1. Приложение регистрирует push-токен через `POST /api/user/registerPushToken`
+   (платформа `"web"`; у нативного — `"android"` + `bundle`).
+2. Сервер шлёт **Firebase Cloud Messaging (FCM)** push при входящем звонке/событии.
+3. Service Worker `firebase-messaging-sw.js` ловит сообщение; в `data` приходят поля
+   `action` (показ уведомления) и `server` (обновление состояния).
+4. В UI показываются кнопки: **«Ответить»**, **«Игнорировать»**, **«Открыть»**.
+5. «Ответить» — просто открывает живой видеопоток камеры домофона (HLS из `/api/cctv/all`),
+   «Игнорировать» — закрывает уведомление.
+
+FCM-проект (публичные идентификаторы, не секреты): project `lanta-22e63`,
+sender `958956900245`, service worker `firebase-messaging-sw.js`.
+
+### 8.4. Открытие двери
+
+Открытие двери — это **обычный REST-запрос** (не DTMF-тон в звонке):
+```
+POST /api/address/openDoor
+Body: {"domophoneId": "<domophoneId>", "doorId": <doorId>}
+```
+- `domophoneId` — из `getAddressList.doors[].domophoneId` (например `1063`, `1059`, `1061`);
+- `doorId` — из `getAddressList.doors[].doorId` (в нашей квартире `0`).
+
+`domophoneId` в `getAddressList` совпадает с `objectId` в событиях `plog`.
+
+### 8.5. Выводы для интеграции в аддон
+
+- Мгновенный звонок = FCM push. Для Python-аддона это тяжёлая интеграция (FCM-клиент +
+  service worker), проще оставить опрос `plog` (события `"1"`/`"2"`) с коротким интервалом.
+- Открытие двери реализуемо: POST `address/openDoor` с `domophoneId`/`doorId`
+  (см. план v2.5.0 ниже).
