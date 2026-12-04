@@ -11,7 +11,7 @@ FFMPEG = os.environ.get("FFMPEG_PATH", "ffmpeg")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("lanta-proxy")
 
-VERSION = "2.7.0"
+VERSION = "2.7.1"
 
 api_ssl = ssl.create_default_context()
 
@@ -595,8 +595,9 @@ async def go2rtc_cfg(request):
     h = request.headers.get("Host", f"0.0.0.0:{PORT}")
     lines = ["streams:"]
     for k, v in cameras.items():
-        # прямой HLS-прокси: go2rtc забирает поток нативно, без ffmpeg на каждого зрителя
-        lines.append(f"  cam_{k}: http://{h}/stream/{k}/index.m3u8 # {v['title']}")
+        # MPEG-TS с выровненными таймстампами: стабильная запись роликов уведомлений
+        # и плавный WebRTC/MSE в Home Assistant.
+        lines.append(f"  cam_{k}: http://{h}/ts/{k} # {v['title']}")
     return web.Response(text="\n".join(lines) + "\n", content_type="text/yaml")
 
 
@@ -652,7 +653,7 @@ async def proxy_ts(request):
     await resp.prepare(request)
     cmd = [
         FFMPEG, "-hide_banner", "-loglevel", "error",
-        "-fflags", "nobuffer+genpts", "-flags", "low_delay",
+        "-re", "-fflags", "nobuffer+genpts", "-flags", "low_delay",
         "-i", cameras[cid]["link_video"],
         "-c:v", "copy", "-c:a", "aac",
         "-f", "mpegts", "-flush_packets", "1", "-",
@@ -1696,6 +1697,55 @@ async def grab_cam_jpeg(cam: dict) -> bytes:
     return b""
 
 
+async def grab_dvr_jpeg(cam_id, cam: dict, event_ts: int) -> bytes:
+    """Стоп-кадр из облачного DVR по точному времени события (archive-{ts}-6.m3u8)."""
+    try:
+        cid = int(cam_id)
+    except (TypeError, ValueError):
+        cid = None
+    token = cam.get("cam_token") or ""
+    # токен: <h1>-<h2>-<ts_from>-<ts_to>; если до ts_to < 180 с — обновляем камеры
+    if token:
+        parts = token.split("-")
+        if len(parts) >= 4:
+            try:
+                ts_to = int(parts[-1])
+                if ts_to - time.time() < 180:
+                    await refresh_cameras()
+                    if cid is not None and cid in cameras:
+                        cam = cameras[cid]
+                    token = cam.get("cam_token") or ""
+            except (ValueError, IndexError):
+                pass
+    base_url = cam.get("cam_url") or ""
+    if not base_url or not token:
+        return b""
+    m3u8_url = f"{base_url}/archive-{int(event_ts)}-6.m3u8?token={token}"
+    cmd = [FFMPEG, "-hide_banner", "-loglevel", "error", "-y",
+           "-i", m3u8_url, "-frames:v", "1", "-q:v", "3",
+           "-f", "image2pipe", "-vcodec", "mjpeg", "-"]
+    proc = None
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout=8)
+    except asyncio.TimeoutError:
+        log.warning("grab_dvr_jpeg ffmpeg timeout: %s", m3u8_url)
+        if proc is not None and proc.returncode is None:
+            try:
+                proc.kill()
+                await proc.wait()
+            except Exception:
+                pass
+        return b""
+    except Exception as e:
+        log.warning("grab_dvr_jpeg ffmpeg error: %s", e)
+        return b""
+    if out and len(out) > 1000 and out[:2] == b"\xff\xd8":
+        return out
+    return b""
+
+
 async def _match_door_camera(door: str, obj_id: str = ""):
     """Возвращает (cam_id, cam) для двери события; при пустом списке — обновляет камеры."""
     if not cameras:
@@ -2191,9 +2241,13 @@ async def _load_event_media(ev_uuid, code, detail, door, obj_id, dt, matched_cam
                 except Exception as e:
                     log.warning("local face read %s error: %s", face_id, e)
 
-        # последний шанс: живой кадр с камеры двери
+        # кадра нет и известна камера двери: сначала стоп-кадр из DVR по точному
+        # времени события, и только если он не записался — живой кадр камеры.
         if not preview_bytes and matched_cam is not None:
-            preview_bytes = await grab_cam_jpeg(matched_cam)
+            if dt is not None:
+                preview_bytes = await grab_dvr_jpeg(matched_cam_id, matched_cam, int(dt.timestamp()))
+            if not preview_bytes:
+                preview_bytes = await grab_cam_jpeg(matched_cam)
 
         # сохраняем фото и лог события в архив (не блокируя event loop)
         saved_photo_path = await save_event_archive(
