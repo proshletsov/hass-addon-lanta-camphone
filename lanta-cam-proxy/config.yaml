@@ -1,5 +1,5 @@
 name: "Lanta Camera Proxy"
-version: "2.6.1"
+version: "2.7.0"
 slug: "lanta-cam-proxy-local"
 description: "Прокси камер LanTa (mobile.lanta-net.ru) + домофон через MQTT Auto-Discovery + архив"
 arch:
@@ -26,6 +26,7 @@ options:
   mqtt_user: ""
   mqtt_pass: ""
   archive_enabled: true
+  auto_save_dvr_clip: true
   storage_mode: "external"
   external_storage_path: "/media/Lanta_Archive"
   archive_retention_days: 90
@@ -42,6 +43,7 @@ schema:
   mqtt_user: str?
   mqtt_pass: password?
   archive_enabled: bool
+  auto_save_dvr_clip: bool
   storage_mode: list(local|external)
   external_storage_path: str
   archive_retention_days: int(0,3650)

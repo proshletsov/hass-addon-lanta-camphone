@@ -11,6 +11,8 @@ FFMPEG = os.environ.get("FFMPEG_PATH", "ffmpeg")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("lanta-proxy")
 
+VERSION = "2.7.0"
+
 api_ssl = ssl.create_default_context()
 
 stream_ssl = ssl.create_default_context()
@@ -50,6 +52,7 @@ def _load_options() -> dict:
 
 _options = _load_options()
 ARCHIVE_ENABLED = bool(_options.get("archive_enabled", True))
+AUTO_SAVE_DVR_CLIP = bool(_options.get("auto_save_dvr_clip", True))
 STORAGE_MODE = str(_options.get("storage_mode", "external") or "external")
 EXTERNAL_STORAGE_PATH = str(_options.get("external_storage_path", "/media/Lanta_Archive") or "/media/Lanta_Archive")
 ARCHIVE_RETENTION_DAYS = int(_options.get("archive_retention_days", 90) or 0)
@@ -592,7 +595,8 @@ async def go2rtc_cfg(request):
     h = request.headers.get("Host", f"0.0.0.0:{PORT}")
     lines = ["streams:"]
     for k, v in cameras.items():
-        lines.append(f"  cam_{k}: http://{h}/ts/{k} # {v['title']}")
+        # прямой HLS-прокси: go2rtc забирает поток нативно, без ffmpeg на каждого зрителя
+        lines.append(f"  cam_{k}: http://{h}/stream/{k}/index.m3u8 # {v['title']}")
     return web.Response(text="\n".join(lines) + "\n", content_type="text/yaml")
 
 
@@ -620,7 +624,7 @@ async def proxy_stream(request):
             decoded = body.decode("utf-8", "replace").replace(base, f"/stream/{cid}")
             txt = re.sub(r'\?token=[^\s"]+', "", decoded)
             body = txt.encode("utf-8")
-        hdrs = {"Content-Type": ct, "Access-Control-Allow-Origin": "*"}
+        hdrs = {"Content-Type": ct, "Access-Control-Allow-Origin": "*", "Cache-Control": "no-cache"}
         return web.Response(body=body, status=r.status, headers=hdrs)
 
 
@@ -739,6 +743,57 @@ def _parse_local_start(s):
         return None
 
 
+def _load_archive_recent_sync(limit=40):
+    """Последние N записей локального архива (текущий + прошлый месяц), новые сверху."""
+    base = _archive_base()
+    now = datetime.now(MSK)
+    months = [now.strftime("%Y-%m"), (now.replace(day=1) - timedelta(days=1)).strftime("%Y-%m")]
+    entries = []
+    for month in months:
+        path = os.path.join(base, "logs", f"{month}.jsonl")
+        if not os.path.exists(path):
+            continue
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        entries.append(json.loads(line))
+                    except Exception:
+                        continue
+        except Exception as e:
+            log.warning("archive recent read failed %s: %s", path, e)
+    return entries[-limit:][::-1]
+
+
+def _ts_from_log(ts_str):
+    try:
+        return int(datetime.fromisoformat(str(ts_str)).timestamp())
+    except Exception:
+        return None
+
+
+async def archive_photo(request):
+    """Отдача фото из локального архива с защитой от path traversal."""
+    p = request.query.get("path", "")
+    if not p:
+        return web.Response(status=404)
+    base = os.path.realpath(_archive_base())
+    rp = os.path.realpath(p)
+    if not (rp == base or rp.startswith(base + os.sep)):
+        return web.Response(status=403, text="forbidden")
+    if not os.path.isfile(rp):
+        return web.Response(status=404)
+    try:
+        data = await asyncio.to_thread(_read_file, rp)
+    except Exception as e:
+        log.warning("archive_photo read failed: %s", e)
+        return web.Response(status=404)
+    return web.Response(body=data, content_type="image/jpeg")
+
+
 async def archive_page(request):
     cam_options = []
     for cid in sorted(cameras.keys()):
@@ -765,8 +820,34 @@ async def archive_page(request):
         '<button type="submit" formaction="/archive/download">Скачать MP4</button> ',
         '<button type="submit" formaction="/archive/save">Сохранить в архив HA</button>',
         '</form>',
-        '</body>',
     ]
+    # Лента последних событий локального архива
+    parts.append('<h4>Последние события из локального архива</h4>')
+    recent = await asyncio.to_thread(_load_archive_recent_sync, 40)
+    if recent:
+        for rec in recent:
+            ts_str = str(rec.get("timestamp") or "")
+            ts = _ts_from_log(ts_str)
+            door = _door_slug(str(rec.get("door") or ""), str(rec.get("objectId") or ""))
+            ev_name = str(rec.get("event_name") or rec.get("event_code") or "")
+            who = str(rec.get("person") or rec.get("detail") or "")
+            photo = str(rec.get("saved_photo_path") or "")
+            cam_id = rec.get("cam_id")
+            parts.append('<div style="border:1px solid #ccc;border-radius:6px;padding:8px;margin:8px 0;display:flex;align-items:center;gap:12px">')
+            if photo and os.path.isfile(photo):
+                parts.append(f'<img src="/archive/photo?path={esc(photo)}" width="64" height="64" style="object-fit:cover">')
+            else:
+                parts.append('<span style="display:inline-block;width:64px;height:64px;background:#eee"></span>')
+            parts.append('<div style="flex:1">')
+            parts.append(f'<b>{esc(ev_name)}</b> · {esc(ts_str[:16].replace("T", " "))}<br>')
+            parts.append(f'<small>{esc(door)} · {esc(who)}</small>')
+            parts.append('</div>')
+            if cam_id is not None and ts is not None:
+                parts.append(f'<a href="/dvr_clip?cam={int(cam_id)}&start={ts - 4}&duration=15&save_archive=1" style="white-space:nowrap">Клип 15с</a>')
+            parts.append('</div>')
+    else:
+        parts.append('<p><i>Записей в локальном архиве пока нет.</i></p>')
+    parts.append('</body>')
     return web.Response(text="\n".join(parts), content_type="text/html")
 
 
@@ -1150,6 +1231,7 @@ async def people_page(request):
                 parts.append('<td><span style="display:inline-block;width:72px;height:72px;background:#eee;text-align:center;line-height:72px;color:#888">Нет фото</span></td>')
             parts.append(f'<td>faceId<br><small>{esc(fid)}</small></td>')
             parts.append(f'<td><input name="face_{esc(fid)}" value="{esc(name)}" placeholder="Имя"></td>')
+            parts.append(f'<td><a href="/people/remove_face?face_id={esc(fid)}" style="color:#c00;text-decoration:none">Удалить</a></td>')
             parts.append('</tr>')
         parts.append('</table>')
     else:
@@ -1349,6 +1431,19 @@ async def people_hide_face(request):
             pass
         await asyncio.to_thread(save_unknown_faces)
     raise web.HTTPFound("/people?msg=Скрыто")
+
+
+async def people_remove_face(request):
+    """Удаляет ошибочно привязанное имя лица из people['faces'] и локальный файл."""
+    fid = request.query.get("face_id", "")
+    if fid:
+        people.get("faces", {}).pop(fid, None)
+        try:
+            os.remove(local_face_path(fid))
+        except Exception:
+            pass
+        await asyncio.to_thread(save_people)
+    raise web.HTTPFound("/people?msg=Лицо_удалено")
 
 
 # ---------------------------------------------------------------------------
@@ -1779,6 +1874,20 @@ async def save_event_archive(dt, ev_uuid, code, event_name, door, obj_id, cam_id
 
 
 def _cleanup_archive_sync():
+    # очистка «осиротевших» .jpg неопознанных лиц (faceId уже нет в unknown_faces)
+    try:
+        if os.path.isdir(UNKNOWN_IMG_DIR):
+            for fn in os.listdir(UNKNOWN_IMG_DIR):
+                if not fn.lower().endswith(".jpg"):
+                    continue
+                if fn[:-4] not in unknown_faces:
+                    try:
+                        os.remove(os.path.join(UNKNOWN_IMG_DIR, fn))
+                    except Exception as e:
+                        log.warning("orphan unknown face remove failed %s: %s", fn, e)
+    except Exception as e:
+        log.warning("unknown face cleanup error: %s", e)
+
     if ARCHIVE_RETENTION_DAYS <= 0:
         return
     base = _archive_base()
@@ -2038,6 +2147,13 @@ async def finalize_event(ev, code, person, is_known, is_dup, face_id, key, phone
         ev_uuid, code, detail, door, obj_id, dt, matched_cam_id, matched_cam,
         person, is_known, preview_url, face_id, preloaded_bytes,
     ))
+
+    # Авто-сохранение 15-сек DVR-клипа для ключевых событий (в фоне, не блокирует пуш)
+    if ARCHIVE_ENABLED and AUTO_SAVE_DVR_CLIP and not is_dup \
+            and code in ("1", "3", "4", "5", "6") and matched_cam_id and dt:
+        _spawn_bg_task(_auto_save_dvr_bg(
+            ev_uuid, code, detail, door, obj_id, dt, matched_cam_id, person, is_known,
+        ))
     log.info("event %s type=%s person=%r dup=%s", event_data["uuid"], event_data["event_type"], person, is_dup)
 
 
@@ -2104,6 +2220,41 @@ async def _load_event_media(ev_uuid, code, detail, door, obj_id, dt, matched_cam
                 await mqtt_publish(f"{root}/sensor/last_event/attributes", json.dumps(cur, ensure_ascii=False), retain=True)
     except Exception as e:
         log.warning("event media load failed (uuid=%s): %s", ev_uuid, e)
+
+
+async def _auto_save_dvr_bg(ev_uuid, code, detail, door, obj_id, dt, cam_id, person, is_known):
+    """Фоновая выгрузка 15-сек MP4-клипа из DVR ЛанТы для события домофона."""
+    try:
+        # ждём, пока облачный DVR запишет сегменты после момента события
+        await asyncio.sleep(12)
+        base = _archive_base()
+        ts = int(dt.timestamp())
+        door_slug = _door_slug(door, obj_id)
+        ev_slug = EVENT_SHORT.get(code, code)
+        det_slug = _slugify(person if person else detail)
+        short_uuid = re.sub(r"[^0-9a-fA-F]", "", str(ev_uuid))[:8] or "00000000"
+        dirpath = os.path.join(base, "videos", f"{dt.year:04d}", f"{dt.month:02d}", f"{dt.day:02d}")
+        os.makedirs(dirpath, exist_ok=True)
+        filename = f"{dt.strftime('%H-%M-%S')}_{door_slug}_{ev_slug}_{det_slug}_{short_uuid}.mp4"
+        video_path = os.path.join(dirpath, filename)
+        ok = await download_dvr_clip(cam_id, ts - 4, 15, video_path)
+        if not ok:
+            try:
+                os.remove(video_path)
+            except Exception:
+                pass
+            return
+        cur = door_state.get("last_event")
+        if cur and str(cur.get("uuid") or "") == ev_uuid:
+            cur["saved_video"] = video_path
+            if MQTT_HOST:
+                flat = flat_id_cache
+                if flat:
+                    root = f"lanta/{flat}"
+                    await mqtt_publish(f"{root}/sensor/last_event/attributes", json.dumps(cur, ensure_ascii=False), retain=True)
+        log.info("event %s dvr clip saved: %s", ev_uuid, video_path)
+    except Exception as e:
+        log.warning("auto save dvr clip failed (uuid=%s): %s", ev_uuid, e)
 
 
 def _known_nearby(obj_id, ev_ts, batch, all_events, idx=None):
@@ -2403,7 +2554,7 @@ async def publish_discovery(client, flat: str):
         "identifiers": [uid],
         "name": "Домофон LanTa",
         "manufacturer": "LanTa (SmartYard)",
-        "model": "Domophone Proxy v2.6.1",
+        "model": f"Domophone Proxy v{VERSION}",
     }
 
     def sw(name, entity, icon):
@@ -2668,7 +2819,9 @@ app.add_routes([
     web.get("/unknown_img/{face_id}", unknown_img),
     web.post("/people/add_face", people_add_face),
     web.get("/people/hide_face", people_hide_face),
+    web.get("/people/remove_face", people_remove_face),
     web.get("/archive", archive_page),
+    web.get("/archive/photo", archive_photo),
     web.post("/archive/download", archive_download),
     web.post("/archive/save", archive_save),
     web.get("/dvr_clip", dvr_clip),
@@ -2681,5 +2834,5 @@ app.on_startup.append(on_start)
 app.on_cleanup.append(on_stop)
 
 if __name__ == "__main__":
-    log.info("Starting Lanta Camera Proxy v2.6.1 on port %d", PORT)
+    log.info("Starting Lanta Camera Proxy v%s on port %d", VERSION, PORT)
     web.run_app(app, host="0.0.0.0", port=PORT)
