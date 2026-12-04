@@ -2057,7 +2057,7 @@ async def _load_event_media(ev_uuid, code, detail, door, obj_id, dt, matched_cam
                     if r.status == 200:
                         preview_bytes = await r.read()
             except Exception as e:
-                log.warning("preview download failed (%s): %s", url, e)
+                log.warning("preview download failed (%s): %s", preview_url, e)
 
         # не удалось скачать живой кадр — подставляем локальное эталонное фото лица
         if not preview_bytes and face_id:
@@ -2403,7 +2403,7 @@ async def publish_discovery(client, flat: str):
         "identifiers": [uid],
         "name": "Домофон LanTa",
         "manufacturer": "LanTa (SmartYard)",
-        "model": "Domophone Proxy v2.5.1",
+        "model": "Domophone Proxy v2.6.1",
     }
 
     def sw(name, entity, icon):
