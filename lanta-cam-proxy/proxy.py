@@ -1,4 +1,5 @@
 import asyncio, html, json, logging, os, re, shutil, socket, ssl, time, uuid
+from bisect import bisect_left, bisect_right
 from collections import deque
 import aiohttp
 import aiomqtt
@@ -306,7 +307,8 @@ async def api_post(path: str, payload=None):
         else:
             hdr["Content-Type"] = "application/json"
             req_kw = {"headers": hdr, "json": payload}
-        async with s.post(f"{API_BASE}{path}", **req_kw) as r:
+        timeout = aiohttp.ClientTimeout(total=6 if path == "/api/address/plog" else 10)
+        async with s.post(f"{API_BASE}{path}", timeout=timeout, **req_kw) as r:
             txt = await r.text()
             if r.status == 401:
                 set_token_status(False, "unauthorized")
@@ -646,10 +648,9 @@ async def proxy_ts(request):
     await resp.prepare(request)
     cmd = [
         FFMPEG, "-hide_banner", "-loglevel", "error",
-        "-re", "-fflags", "nobuffer+genpts", "-flags", "low_delay",
+        "-fflags", "nobuffer+genpts", "-flags", "low_delay",
         "-i", cameras[cid]["link_video"],
-        "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
-        "-g", "30", "-c:a", "aac", "-vf", "fps=15",
+        "-c:v", "copy", "-c:a", "aac",
         "-f", "mpegts", "-flush_packets", "1", "-",
     ]
     proc = await asyncio.create_subprocess_exec(
@@ -658,7 +659,7 @@ async def proxy_ts(request):
         stderr=asyncio.subprocess.DEVNULL,
     )
     try:
-        while chunk := await proc.stdout.read(4096):
+        while chunk := await proc.stdout.read(32768):
             await resp.write(chunk)
     except Exception:
         pass
@@ -923,8 +924,7 @@ async def ensure_local_face(fid: str, url: str) -> str:
             if r.status == 200:
                 data = await r.read()
                 if data:
-                    with open(path, "wb") as f:
-                        f.write(data)
+                    await asyncio.to_thread(_write_file, path, data)
                     return path
     except Exception as e:
         log.warning("ensure_local_face %s error: %s", fid, e)
@@ -996,17 +996,17 @@ def _unknown_img_path(fid: str) -> str:
     return os.path.join(UNKNOWN_IMG_DIR, f"{fid}.jpg")
 
 
-async def save_unknown_face(ev, face_id: str) -> bytes:
-    """Сохраняет неизвестное лицо (событие 5) в очередь + кадр на диск. Возвращает img_bytes."""
+async def _save_unknown_face_bg(ev, face_id: str):
+    """Фоновая загрузка превью неизвестного лица (событие 5) + сохранение в очередь/на диск."""
     if not face_id:
-        return b""
+        return
     preview_url = ev.get("preview") or ""
     img_bytes = b""
     if preview_url:
         try:
             url = preview_url if preview_url.startswith("http") else f"{API_BASE}{preview_url}"
             s = await http_sess()
-            async with s.get(url, timeout=aiohttp.ClientTimeout(total=15)) as r:
+            async with s.get(url, timeout=aiohttp.ClientTimeout(total=8)) as r:
                 if r.status == 200:
                     img_bytes = await r.read()
         except Exception as e:
@@ -1036,7 +1036,30 @@ async def save_unknown_face(ev, face_id: str) -> bytes:
             log.warning("unknown face image save failed: %s", e)
 
     await asyncio.to_thread(save_unknown_faces)
-    return img_bytes
+
+
+async def _companion_archive_bg(ev, code, person, face_id, obj_id, ev_dt):
+    """Архив события-«попутчика» (без пуша): качаем превью и сохраняем фото/лог в фоне."""
+    try:
+        door = ev.get("mechanizmaDescription") or obj_id
+        matched_cid, _ = await _match_door_camera(door, obj_id)
+        preview_bytes = b""
+        preview_url = ev.get("preview") or ""
+        if preview_url:
+            try:
+                url = preview_url if preview_url.startswith("http") else f"{API_BASE}{preview_url}"
+                s = await http_sess()
+                async with s.get(url, timeout=aiohttp.ClientTimeout(total=4)) as r:
+                    if r.status == 200:
+                        preview_bytes = await r.read()
+            except Exception as e:
+                log.warning("companion preview download failed: %s", e)
+        await save_event_archive(
+            ev_dt, str(ev.get("uuid") or ""), code, EVENT_TYPES.get(code, code),
+            door, obj_id, matched_cid, person, False, face_id, preview_bytes,
+        )
+    except Exception as e:
+        log.warning("companion archive failed: %s", e)
 
 
 def _collect_keys_from(events, keys):
@@ -1194,7 +1217,7 @@ async def people_save(request):
                 people.setdefault("phones", {})[pid] = v
             else:
                 people.setdefault("phones", {}).pop(pid, None)
-    save_people()
+    await asyncio.to_thread(save_people)
     raise web.HTTPFound("/people?msg=Сохранено")
 
 
@@ -1203,8 +1226,8 @@ async def face_img(request):
     path = local_face_path(fid)
     if os.path.exists(path) and os.path.getsize(path) > 0:
         try:
-            with open(path, "rb") as f:
-                return web.Response(body=f.read(), content_type="image/jpeg")
+            data = await asyncio.to_thread(_read_file, path)
+            return web.Response(body=data, content_type="image/jpeg")
         except Exception as e:
             log.warning("face_img local read %s error: %s", fid, e)
     img = faces_cache.get(fid)
@@ -1221,8 +1244,7 @@ async def face_img(request):
                 return web.Response(status=r.status)
             data = await r.read()
             try:
-                with open(path, "wb") as f:
-                    f.write(data)
+                await asyncio.to_thread(_write_file, path, data)
             except Exception:
                 pass
             return web.Response(body=data, content_type=r.headers.get("Content-Type", "image/jpeg"))
@@ -1236,8 +1258,8 @@ async def unknown_img(request):
     path = _unknown_img_path(fid)
     if os.path.exists(path) and os.path.getsize(path) > 0:
         try:
-            with open(path, "rb") as f:
-                return web.Response(body=f.read(), content_type="image/jpeg")
+            data = await asyncio.to_thread(_read_file, path)
+            return web.Response(body=data, content_type="image/jpeg")
         except Exception as e:
             log.warning("unknown_img read %s error: %s", fid, e)
     return web.Response(status=404, text="not found")
@@ -1280,7 +1302,7 @@ async def people_add_face(request):
 
     # 2) сохраняем в базу имён под присвоенным faceId
     people.setdefault("faces", {})[new_face_id] = name
-    save_people()
+    await asyncio.to_thread(save_people)
 
     # 2б) мгновенно переименовываем карточку в HA (без нового uuid, чтобы не было повторного пуша)
     old_labels = {f"Неизвестный ({face_id})", f"Неизвестный ({new_face_id})"}
@@ -1408,6 +1430,67 @@ def match_known_face(ev: dict, all_events) -> str:
     return best_name
 
 
+# ---------------------------------------------------------------------------
+# Индексная выборка лиц (O(N) построение + O(log N) поиск вместо O(N^2))
+# ---------------------------------------------------------------------------
+def _build_face_index(all_events):
+    """Индекс лиц по objectId: {objectId: [(ts, ev), ...]} отсортированный по ts."""
+    idx = {}
+    for ev in all_events:
+        if str(ev.get("event") or "") != "5":
+            continue
+        obj = str(ev.get("objectId") or "")
+        if not obj:
+            continue
+        dt = parse_dt(ev.get("date"))
+        if dt is None:
+            continue
+        idx.setdefault(obj, []).append((dt.timestamp(), ev))
+    for obj, lst in idx.items():
+        lst.sort(key=lambda p: p[0])
+    return idx
+
+
+def _indexed_face_candidates(idx, ev_ts: float, obj_id: str, window: float = 35):
+    """Кандидаты-лица на той же двери в окне ±window секунд (бинарный поиск)."""
+    lst = idx.get(obj_id)
+    if not lst:
+        return []
+    tss = [p[0] for p in lst]
+    lo = bisect_left(tss, ev_ts - window)
+    hi = bisect_right(tss, ev_ts + window)
+    return [(abs(ev_ts - ts), f) for ts, f in lst[lo:hi]]
+
+
+def _face_result_from(idx, ev: dict, ev_ts: float):
+    """Один проход по кандидатам: (best_face_event, face_id, known_name, preview_url)."""
+    code = str(ev.get("event") or "")
+    if code not in ("1", "2", "3", "6"):
+        return None, "", "", ""
+    cands = _indexed_face_candidates(idx, ev_ts, str(ev.get("objectId") or ""))
+    if not cands:
+        return None, "", "", ""
+    best = None
+    best_tier = -1
+    best_delta = None
+    best_name = ""
+    best_name_delta = None
+    for delta, f in cands:
+        tier = _face_tier(f)
+        if tier > best_tier or (tier == best_tier and (best_delta is None or delta < best_delta)):
+            best = f
+            best_tier = tier
+            best_delta = delta
+        fid = str(_detailx(f).get("faceId") or "")
+        nm = people.get("faces", {}).get(fid, "")
+        if nm and (best_name_delta is None or delta < best_name_delta):
+            best_name = nm
+            best_name_delta = delta
+    fid = str(_detailx(best).get("faceId") or "") if best else ""
+    preview = (best.get("preview") or "") if best else ""
+    return best, fid, best_name, preview
+
+
 async def fetch_plog(flat: str, day: str):
     try:
         st, d = await api_post("/api/address/plog", {"flatId": flat, "day": day})
@@ -1422,7 +1505,16 @@ async def fetch_plog(flat: str, day: str):
         log.warning("plog fetch: неожиданная структура ответа (day=%s)", day)
         return []
     out = [dict(x) for x in arr if isinstance(x, dict)]
-    out.sort(key=lambda x: (str(x.get("date") or ""), str(x.get("uuid") or "")), reverse=True)
+    # API отдаёт события уже упорядоченными — проверяем направление по краям,
+    # полную сортировку делаем только при неопределённом порядке.
+    if len(out) >= 2:
+        def _k(x):
+            return (str(x.get("date") or ""), str(x.get("uuid") or ""))
+        first, last = _k(out[0]), _k(out[-1])
+        if first < last:
+            out.reverse()  # восходящий -> нисходящий
+        elif first == last:
+            out.sort(key=_k, reverse=True)
     return out
 
 
@@ -1442,6 +1534,17 @@ async def flash_binary(topic: str, seconds=15):
 async def _flash_off(topic: str, seconds: int):
     await asyncio.sleep(seconds)
     await mqtt_publish(topic, "OFF", retain=True)
+
+
+# Фоновые задачи (догрузка медиа и т.п.) — держим ссылки, чтобы избежать GC
+_bg_tasks: set = set()
+
+
+def _spawn_bg_task(coro) -> asyncio.Task:
+    t = asyncio.create_task(coro)
+    _bg_tasks.add(t)
+    t.add_done_callback(_bg_tasks.discard)
+    return t
 
 
 DOOR_KEYWORDS = ("лифт", "двор", "подъезд", "лестница", "вход", "улица")
@@ -1617,6 +1720,11 @@ def _write_file(path: str, data: bytes):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "wb") as f:
         f.write(data)
+
+
+def _read_file(path: str) -> bytes:
+    with open(path, "rb") as f:
+        return f.read()
 
 
 def _append_jsonl(path: str, entry: dict):
@@ -1925,51 +2033,67 @@ async def finalize_event(ev, code, person, is_known, is_dup, face_id, key, phone
             elif code in ("1", "2"):
                 await flash_binary(f"{root}/binary_sensor/call/state")
 
-    # Скачиваем фото уже ПОСЛЕ публикации события (не задерживаем пуш)
-    preview_bytes = b""
-    if preloaded_bytes:
-        preview_bytes = preloaded_bytes
-    elif preview_url:
-        try:
-            url = preview_url if preview_url.startswith("http") else f"{API_BASE}{preview_url}"
-            s = await http_sess()
-            async with s.get(url, timeout=aiohttp.ClientTimeout(total=15)) as r:
-                if r.status == 200:
-                    preview_bytes = await r.read()
-        except Exception as e:
-            log.warning("preview download failed (%s): %s", url, e)
+    # Фоновая догрузка медиа (фото/кадр/архив) — не блокирует очередь событий.
+    _spawn_bg_task(_load_event_media(
+        ev_uuid, code, detail, door, obj_id, dt, matched_cam_id, matched_cam,
+        person, is_known, preview_url, face_id, preloaded_bytes,
+    ))
+    log.info("event %s type=%s person=%r dup=%s", event_data["uuid"], event_data["event_type"], person, is_dup)
 
-    # не удалось скачать живой кадр — подставляем локальное эталонное фото лица
-    if not preview_bytes and face_id:
-        src = None
-        lp = local_face_path(face_id)
-        if os.path.exists(lp) and os.path.getsize(lp) > 0:
-            src = lp
-        else:
-            up = _unknown_img_path(face_id)
-            if os.path.exists(up) and os.path.getsize(up) > 0:
-                src = up
-        if src:
+
+async def _load_event_media(ev_uuid, code, detail, door, obj_id, dt, matched_cam_id,
+                            matched_cam, person, is_known, preview_url, face_id,
+                            preloaded_bytes):
+    """Фоновая догрузка фото/кадра/архива события после мгновенной публикации."""
+    try:
+        preview_bytes = b""
+        if preloaded_bytes:
+            preview_bytes = preloaded_bytes
+        elif preview_url:
             try:
-                with open(src, "rb") as f:
-                    preview_bytes = f.read()
+                url = preview_url if preview_url.startswith("http") else f"{API_BASE}{preview_url}"
+                s = await http_sess()
+                async with s.get(url, timeout=aiohttp.ClientTimeout(total=4)) as r:
+                    if r.status == 200:
+                        preview_bytes = await r.read()
             except Exception as e:
-                log.warning("local face read %s error: %s", face_id, e)
+                log.warning("preview download failed (%s): %s", url, e)
 
-    # последний шанс: живой кадр с камеры двери
-    if not preview_bytes and matched_cam is not None:
-        preview_bytes = await grab_cam_jpeg(matched_cam)
+        # не удалось скачать живой кадр — подставляем локальное эталонное фото лица
+        if not preview_bytes and face_id:
+            src = None
+            lp = local_face_path(face_id)
+            if os.path.exists(lp) and os.path.getsize(lp) > 0:
+                src = lp
+            else:
+                up = _unknown_img_path(face_id)
+                if os.path.exists(up) and os.path.getsize(up) > 0:
+                    src = up
+            if src:
+                try:
+                    preview_bytes = await asyncio.to_thread(_read_file, src)
+                except Exception as e:
+                    log.warning("local face read %s error: %s", face_id, e)
 
-    # сохраняем фото и лог события в архив (не блокируя event loop)
-    saved_photo_path = await save_event_archive(
-        dt, ev_uuid, code, EVENT_TYPES.get(code, code),
-        door, obj_id, matched_cam_id, person, is_known, detail, preview_bytes,
-    )
-    event_data["saved_photo"] = saved_photo_path
+        # последний шанс: живой кадр с камеры двери
+        if not preview_bytes and matched_cam is not None:
+            preview_bytes = await grab_cam_jpeg(matched_cam)
 
-    # догружаем кадр и обновляем атрибуты события вторым апдейтом
-    if preview_bytes:
-        event_data["has_frame"] = True
+        # сохраняем фото и лог события в архив (не блокируя event loop)
+        saved_photo_path = await save_event_archive(
+            dt, ev_uuid, code, EVENT_TYPES.get(code, code),
+            door, obj_id, matched_cam_id, person, is_known, detail, preview_bytes,
+        )
+
+        # второй апдейт — только если событие всё ещё актуально (uuid совпадает),
+        # чтобы запоздалое фото старого события не перезаписало кадр нового.
+        cur = door_state.get("last_event")
+        if not (cur and str(cur.get("uuid") or "") == ev_uuid):
+            return
+        cur["saved_photo"] = saved_photo_path
+        if not preview_bytes:
+            return
+        cur["has_frame"] = True
         door_state["last_preview_bytes"] = preview_bytes
         door_state["last_preview_url"] = preview_url
         if MQTT_HOST:
@@ -1977,12 +2101,12 @@ async def finalize_event(ev, code, person, is_known, is_dup, face_id, key, phone
             if flat:
                 root = f"lanta/{flat}"
                 await mqtt_publish(f"{root}/camera/last_frame", preview_bytes, retain=True)
-                await mqtt_publish(f"{root}/sensor/last_event/attributes", json.dumps(event_data, ensure_ascii=False), retain=True)
+                await mqtt_publish(f"{root}/sensor/last_event/attributes", json.dumps(cur, ensure_ascii=False), retain=True)
+    except Exception as e:
+        log.warning("event media load failed (uuid=%s): %s", ev_uuid, e)
 
-    log.info("event %s type=%s person=%r dup=%s", event_data["uuid"], event_data["event_type"], person, is_dup)
 
-
-def _known_nearby(obj_id, ev_ts, batch, all_events):
+def _known_nearby(obj_id, ev_ts, batch, all_events, idx=None):
     """Есть ли проход СВОЕГО (is_known=True) на той же двери в окне ±20с."""
     if obj_id in last_known_door and abs(ev_ts - last_known_door[obj_id]) <= 20:
         return True
@@ -1997,7 +2121,12 @@ def _known_nearby(obj_id, ev_ts, batch, all_events):
         elif o_code == "3":
             o_person = people.get("keys", {}).get(str(o_dx.get("key") or other.get("detail") or ""), "")
         elif o_code == "6":
-            o_person = match_known_face(other, all_events)
+            if idx is not None:
+                o_dt = parse_dt(other.get("date"))
+                o_ts = o_dt.timestamp() if o_dt else time.time()
+                _, _, o_person, _ = _face_result_from(idx, other, o_ts)
+            else:
+                o_person = match_known_face(other, all_events)
         if not o_person:
             continue
         o_dt = parse_dt(other.get("date"))
@@ -2009,6 +2138,7 @@ def _known_nearby(obj_id, ev_ts, batch, all_events):
 
 async def process_events(all_events, new_events):
     global _fast_poll_until
+    idx = _build_face_index(all_events)
     for ev in new_events:
         code = str(ev.get("event") or "")
         if code not in ("1", "2", "3", "4", "5", "6"):
@@ -2022,42 +2152,39 @@ async def process_events(all_events, new_events):
         face_id = ""
         key = ""
         phone = ""
-        preloaded = b""
+
+        # одно обращение к индексу лиц на событие (для кодов 1/2/3/6)
+        _, best_face_id, known_name, stitched_preview = _face_result_from(idx, ev, ev_ts)
 
         if code == "5":
             face_id = str(dx.get("faceId") or "")
             person = people.get("faces", {}).get(face_id, "")
             is_known = bool(person)
             if not is_known:
-                # всегда сохраняем лицо + кадр для вкладки /people (и получаем байты без повтора)
-                preloaded = await save_unknown_face(ev, face_id)
+                # сохраняем лицо + кадр в фоне (не блокируем отправку пуша)
+                _spawn_bg_task(_save_unknown_face_bg(ev, face_id))
                 person = f"Неизвестный ({face_id})" if face_id else "Неизвестный"
                 # защита от попутчиков: свой прошёл на этой двери ±20с -> только в архив
-                if _known_nearby(obj_id, ev_ts, new_events, all_events):
-                    door = ev.get("mechanizmaDescription") or obj_id
-                    matched_cid, _ = await _match_door_camera(door, obj_id)
-                    await save_event_archive(
-                        ev_dt, str(ev.get("uuid") or ""), code, EVENT_TYPES.get(code, code),
-                        door, obj_id, matched_cid, person, False, face_id, preloaded,
-                    )
+                if _known_nearby(obj_id, ev_ts, new_events, all_events, idx):
+                    _spawn_bg_task(_companion_archive_bg(ev, code, person, face_id, obj_id, ev_dt))
                     continue
         elif code == "3":
             key = str(dx.get("key") or ev.get("detail") or "")
             person = people.get("keys", {}).get(key, "")
             is_known = bool(person)
-            face_id = _best_face_id(ev, all_events)
+            face_id = best_face_id
         elif code == "4":
             phone = norm_phone(str(dx.get("phone") or ""))
             person = people.get("phones", {}).get(phone, "")
             is_known = bool(person)
         elif code == "6":
-            person = match_known_face(ev, all_events)
+            person = known_name
             is_known = bool(person)
             if not is_known:
                 person = "Неизвестный (по коду)"
-            face_id = _best_face_id(ev, all_events)
+            face_id = best_face_id
         elif code in ("1", "2"):
-            face_id = _best_face_id(ev, all_events)
+            face_id = best_face_id
 
         # адаптивный опрос plog: входящий звонок (1) -> быстрый режим 45 с,
         # ответ/сброс (2) или открытие двери (3/4/6) -> штатный интервал
@@ -2094,9 +2221,9 @@ async def process_events(all_events, new_events):
 
         preview_url = ev.get("preview") or ""
         if not preview_url:
-            preview_url = stitch_preview(ev, all_events)
+            preview_url = stitched_preview
 
-        await finalize_event(ev, code, person, is_known, is_dup, face_id, key, phone, preview_url, dx, preloaded_bytes=preloaded)
+        await finalize_event(ev, code, person, is_known, is_dup, face_id, key, phone, preview_url, dx)
 
 
 async def poll_plog():
@@ -2554,5 +2681,5 @@ app.on_startup.append(on_start)
 app.on_cleanup.append(on_stop)
 
 if __name__ == "__main__":
-    log.info("Starting Lanta Camera Proxy v2.5.1 on port %d", PORT)
+    log.info("Starting Lanta Camera Proxy v2.6.1 on port %d", PORT)
     web.run_app(app, host="0.0.0.0", port=PORT)
