@@ -1,5 +1,5 @@
 name: "Lanta Camera Proxy"
-version: "2.7.1"
+version: "2.7.2"
 slug: "lanta-cam-proxy-local"
 description: "Прокси камер LanTa (mobile.lanta-net.ru) + домофон через MQTT Auto-Discovery + архив"
 arch:

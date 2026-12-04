@@ -11,7 +11,7 @@ FFMPEG = os.environ.get("FFMPEG_PATH", "ffmpeg")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("lanta-proxy")
 
-VERSION = "2.7.1"
+VERSION = "2.7.2"
 
 api_ssl = ssl.create_default_context()
 
@@ -1673,6 +1673,7 @@ async def grab_cam_jpeg(cam: dict) -> bytes:
     if not link:
         return b""
     cmd = [FFMPEG, "-hide_banner", "-loglevel", "error", "-y",
+           "-analyzeduration", "500000", "-probesize", "500000",
            "-i", link, "-frames:v", "1", "-q:v", "3",
            "-f", "image2pipe", "-vcodec", "mjpeg", "-"]
     proc = None
@@ -1698,7 +1699,7 @@ async def grab_cam_jpeg(cam: dict) -> bytes:
 
 
 async def grab_dvr_jpeg(cam_id, cam: dict, event_ts: int) -> bytes:
-    """Стоп-кадр из облачного DVR по точному времени события (archive-{ts}-6.m3u8)."""
+    """Стоп-кадр из облачного DVR по точному времени события (archive-{ts}-2.m3u8)."""
     try:
         cid = int(cam_id)
     except (TypeError, ValueError):
@@ -1720,8 +1721,9 @@ async def grab_dvr_jpeg(cam_id, cam: dict, event_ts: int) -> bytes:
     base_url = cam.get("cam_url") or ""
     if not base_url or not token:
         return b""
-    m3u8_url = f"{base_url}/archive-{int(event_ts)}-6.m3u8?token={token}"
+    m3u8_url = f"{base_url}/archive-{int(event_ts)}-2.m3u8?token={token}"
     cmd = [FFMPEG, "-hide_banner", "-loglevel", "error", "-y",
+           "-analyzeduration", "500000", "-probesize", "500000",
            "-i", m3u8_url, "-frames:v", "1", "-q:v", "3",
            "-f", "image2pipe", "-vcodec", "mjpeg", "-"]
     proc = None
