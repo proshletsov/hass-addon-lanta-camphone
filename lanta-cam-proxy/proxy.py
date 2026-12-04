@@ -1876,6 +1876,56 @@ async def finalize_event(ev, code, person, is_known, is_dup, face_id, key, phone
     # камера двери определяется ВСЕГДА (cam_id нужен для записи ролика через go2rtc)
     matched_cam_id, matched_cam = await _match_door_camera(door, obj_id)
 
+    # обновляем компактную историю recent_events (без дублей прохода и uuid)
+    ev_uuid = str(ev.get("uuid") or "")
+    if not is_dup and (not ev_uuid or ev_uuid not in _seen_uuids):
+        if ev_uuid:
+            _seen_uuids.append(ev_uuid)
+        recent_events.appendleft(_make_recent_entry(date_str, code, person, is_known, door, obj_id))
+
+    # Собираем событие и публикуем его в MQTT СРАЗУ (фото ещё не скачано — has_frame=False).
+    # Это убирает задержку скачивания превью (~до 15 с) из критического пути пуша:
+    # пуш о входе уходит мгновенно, а фото/кадр догружаются вторым апдейтом.
+    event_data = {
+        "uuid": ev_uuid,
+        "event_code": code,
+        "event_type": EVENT_TYPES.get(code, code),
+        "person": person,
+        "is_known": is_known,
+        "is_duplicate_pass": is_dup,
+        "door": door,
+        "objectId": obj_id,
+        "cam_id": matched_cam_id,
+        "code": code_val,
+        "key": key,
+        "phone": phone,
+        "face_id": face_id,
+        "face_preview": f"/face_img/{face_id}" if face_id else "",
+        "has_frame": bool(preloaded_bytes),
+        "date": date_str,
+        "iso_date": iso,
+        "preview_url": preview_url,
+        "local_preview": "/event_preview",
+        "door_code": door_code,
+        "saved_photo": "",
+        "recent_events": list(recent_events),
+    }
+    door_state["last_event"] = event_data
+
+    if MQTT_HOST:
+        flat = flat_id_cache
+        if flat:
+            root = f"lanta/{flat}"
+            if preloaded_bytes:
+                await mqtt_publish(f"{root}/camera/last_frame", preloaded_bytes, retain=True)
+            await mqtt_publish(f"{root}/sensor/last_event/state", event_data["event_type"], retain=True)
+            await mqtt_publish(f"{root}/sensor/last_event/attributes", json.dumps(event_data, ensure_ascii=False), retain=True)
+            if code == "6":
+                await flash_binary(f"{root}/binary_sensor/door_code/state")
+            elif code in ("1", "2"):
+                await flash_binary(f"{root}/binary_sensor/call/state")
+
+    # Скачиваем фото уже ПОСЛЕ публикации события (не задерживаем пуш)
     preview_bytes = b""
     if preloaded_bytes:
         preview_bytes = preloaded_bytes
@@ -1912,59 +1962,23 @@ async def finalize_event(ev, code, person, is_known, is_dup, face_id, key, phone
 
     # сохраняем фото и лог события в архив (не блокируя event loop)
     saved_photo_path = await save_event_archive(
-        dt, str(ev.get("uuid") or ""), code, EVENT_TYPES.get(code, code),
+        dt, ev_uuid, code, EVENT_TYPES.get(code, code),
         door, obj_id, matched_cam_id, person, is_known, detail, preview_bytes,
     )
+    event_data["saved_photo"] = saved_photo_path
 
-    # обновляем компактную историю recent_events (без дублей прохода и uuid)
-    ev_uuid = str(ev.get("uuid") or "")
-    if not is_dup and (not ev_uuid or ev_uuid not in _seen_uuids):
-        if ev_uuid:
-            _seen_uuids.append(ev_uuid)
-        recent_events.appendleft(_make_recent_entry(date_str, code, person, is_known, door, obj_id))
-
-    event_data = {
-        "uuid": str(ev.get("uuid") or ""),
-        "event_code": code,
-        "event_type": EVENT_TYPES.get(code, code),
-        "person": person,
-        "is_known": is_known,
-        "is_duplicate_pass": is_dup,
-        "door": door,
-        "objectId": obj_id,
-        "cam_id": matched_cam_id,
-        "code": code_val,
-        "key": key,
-        "phone": phone,
-        "face_id": face_id,
-        "face_preview": f"/face_img/{face_id}" if face_id else "",
-        "has_frame": bool(preview_bytes),
-        "date": date_str,
-        "iso_date": iso,
-        "preview_url": preview_url,
-        "local_preview": "/event_preview",
-        "door_code": door_code,
-        "saved_photo": saved_photo_path,
-        "recent_events": list(recent_events),
-    }
-    door_state["last_event"] = event_data
+    # догружаем кадр и обновляем атрибуты события вторым апдейтом
     if preview_bytes:
+        event_data["has_frame"] = True
         door_state["last_preview_bytes"] = preview_bytes
         door_state["last_preview_url"] = preview_url
-
-    if MQTT_HOST:
-        flat = flat_id_cache
-        if flat:
-            root = f"lanta/{flat}"
-            # сначала кадр, затем state/attributes — чтобы триггер по uuid уже видел свежий кадр
-            if preview_bytes:
+        if MQTT_HOST:
+            flat = flat_id_cache
+            if flat:
+                root = f"lanta/{flat}"
                 await mqtt_publish(f"{root}/camera/last_frame", preview_bytes, retain=True)
-            await mqtt_publish(f"{root}/sensor/last_event/state", event_data["event_type"], retain=True)
-            await mqtt_publish(f"{root}/sensor/last_event/attributes", json.dumps(event_data, ensure_ascii=False), retain=True)
-            if code == "6":
-                await flash_binary(f"{root}/binary_sensor/door_code/state")
-            elif code in ("1", "2"):
-                await flash_binary(f"{root}/binary_sensor/call/state")
+                await mqtt_publish(f"{root}/sensor/last_event/attributes", json.dumps(event_data, ensure_ascii=False), retain=True)
+
     log.info("event %s type=%s person=%r dup=%s", event_data["uuid"], event_data["event_type"], person, is_dup)
 
 
