@@ -11,7 +11,7 @@ FFMPEG = os.environ.get("FFMPEG_PATH", "ffmpeg")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("lanta-proxy")
 
-VERSION = "2.7.2"
+VERSION = "2.7.3"
 
 api_ssl = ssl.create_default_context()
 
@@ -1593,6 +1593,9 @@ async def fetch_plog(flat: str, day: str):
     except Exception as e:
         log.warning("plog fetch error: %s", e)
         return []
+    if st == 204:
+        log.debug("plog fetch: нет событий (day=%s)", day)
+        return []
     if st != 200:
         log.warning("plog fetch: неожиданный статус %s (day=%s)", st, day)
         return []
@@ -1651,6 +1654,31 @@ DOOR_CAM_MAP = {
     "1059": 3987,   # Подъезд / лестница
     "1061": 3988,   # Лифт
 }
+
+
+def _lookup_door_camera(obj_id: str, door: str = ""):
+    """Синхронный поиск камеры по уже загруженному кэшу (без сетевых запросов).
+
+    Нужен, чтобы не блокировать публикацию события в MQTT ожиданием
+    refresh_cameras()/API. Если камеры ещё не загружены — вернёт (None, None),
+    а фоновая задача _event_media_pipeline уточнит камеру и догрузит медиа.
+    """
+    cid = DOOR_CAM_MAP.get(str(obj_id or ""))
+    if cid is not None:
+        return cid, cameras.get(cid)
+
+    dl = (door or "").lower()
+    for cam_id, cam in cameras.items():
+        title = (cam.get("title") or "").lower()
+        if any(kw in dl and kw in title for kw in DOOR_KEYWORDS):
+            return cam_id, cam
+    for cam_id, cam in cameras.items():
+        if "подъезд" in (cam.get("title") or "").lower():
+            return cam_id, cam
+    if cameras:
+        cam_id = next(iter(cameras))
+        return cam_id, cameras[cam_id]
+    return None, None
 
 
 async def grab_cam_jpeg(cam: dict) -> bytes:
@@ -2127,6 +2155,8 @@ async def finalize_event(ev, code, person, is_known, is_dup, face_id, key, phone
     date_str = ev.get("date") or ""
     dt = parse_dt(date_str)
     iso = dt.isoformat() if dt else ""
+    received_at = datetime.now(MSK)
+    lag_seconds = round((received_at - dt).total_seconds(), 1) if dt else None
     code_val = str(dx.get("code") or ev.get("detail") or "")
     door_code = str((door_state.get("settings") or {}).get("doorCode", "") or "")
 
@@ -2142,8 +2172,10 @@ async def finalize_event(ev, code, person, is_known, is_dup, face_id, key, phone
     else:
         detail = ""
 
-    # камера двери определяется ВСЕГДА (cam_id нужен для записи ролика через go2rtc)
-    matched_cam_id, matched_cam = await _match_door_camera(door, obj_id)
+    # cam_id для известных дверей берём синхронно, без await: публикация в MQTT
+    # не должна ждать refresh_cameras()/API. Если камеры ещё нет в кэше,
+    # _event_media_pipeline уточнит её в фоне и догрузит медиа.
+    matched_cam_id, matched_cam = _lookup_door_camera(obj_id, door)
 
     # обновляем компактную историю recent_events (без дублей прохода и uuid)
     ev_uuid = str(ev.get("uuid") or "")
@@ -2173,6 +2205,8 @@ async def finalize_event(ev, code, person, is_known, is_dup, face_id, key, phone
         "has_frame": bool(preloaded_bytes),
         "date": date_str,
         "iso_date": iso,
+        "received_at": received_at.isoformat(),
+        "lag_seconds": lag_seconds,
         "preview_url": preview_url,
         "local_preview": "/event_preview",
         "door_code": door_code,
@@ -2180,6 +2214,9 @@ async def finalize_event(ev, code, person, is_known, is_dup, face_id, key, phone
         "recent_events": list(recent_events),
     }
     door_state["last_event"] = event_data
+
+    if lag_seconds is not None and lag_seconds > 10:
+        log.warning("event %s lag %.1fs (date=%s)", ev_uuid, lag_seconds, date_str)
 
     if MQTT_HOST:
         flat = flat_id_cache
@@ -2194,18 +2231,11 @@ async def finalize_event(ev, code, person, is_known, is_dup, face_id, key, phone
             elif code in ("1", "2"):
                 await flash_binary(f"{root}/binary_sensor/call/state")
 
-    # Фоновая догрузка медиа (фото/кадр/архив) — не блокирует очередь событий.
-    _spawn_bg_task(_load_event_media(
+    # Фоновая задача: при необходимости уточняет камеру, затем грузит фото/клип.
+    _spawn_bg_task(_event_media_pipeline(
         ev_uuid, code, detail, door, obj_id, dt, matched_cam_id, matched_cam,
-        person, is_known, preview_url, face_id, preloaded_bytes,
+        person, is_known, is_dup, preview_url, face_id, preloaded_bytes,
     ))
-
-    # Авто-сохранение 15-сек DVR-клипа для ключевых событий (в фоне, не блокирует пуш)
-    if ARCHIVE_ENABLED and AUTO_SAVE_DVR_CLIP and not is_dup \
-            and code in ("1", "3", "4", "5", "6") and matched_cam_id and dt:
-        _spawn_bg_task(_auto_save_dvr_bg(
-            ev_uuid, code, detail, door, obj_id, dt, matched_cam_id, person, is_known,
-        ))
     log.info("event %s type=%s person=%r dup=%s", event_data["uuid"], event_data["event_type"], person, is_dup)
 
 
@@ -2311,6 +2341,46 @@ async def _auto_save_dvr_bg(ev_uuid, code, detail, door, obj_id, dt, cam_id, per
         log.info("event %s dvr clip saved: %s", ev_uuid, video_path)
     except Exception as e:
         log.warning("auto save dvr clip failed (uuid=%s): %s", ev_uuid, e)
+
+
+async def _event_media_pipeline(ev_uuid, code, detail, door, obj_id, dt, cam_id, cam,
+                                person, is_known, is_dup, preview_url, face_id,
+                                preloaded_bytes):
+    """Фоновая задача: уточняет камеру (если её нет в кэше) и грузит медиа.
+
+    Публикация события в MQTT уже выполнена в finalize_event(), поэтому
+    сетевой refresh_cameras() здесь не задерживает ни сенсор, ни автоматизации.
+    """
+    if cam is None:
+        try:
+            resolved_id, resolved_cam = await _match_door_camera(door, obj_id)
+            if resolved_id is not None or resolved_cam is not None:
+                cam_id, cam = resolved_id, resolved_cam
+                cur = door_state.get("last_event")
+                if cur and str(cur.get("uuid") or "") == ev_uuid:
+                    cur["cam_id"] = cam_id
+                    flat = flat_id_cache or await get_flat_id_cached()
+                    if MQTT_HOST and flat:
+                        await mqtt_publish(
+                            f"lanta/{flat}/sensor/last_event/attributes",
+                            json.dumps(cur, ensure_ascii=False),
+                            retain=True,
+                        )
+        except Exception as e:
+            log.warning("event camera resolve failed (uuid=%s): %s", ev_uuid, e)
+
+    tasks = [
+        _load_event_media(
+            ev_uuid, code, detail, door, obj_id, dt, cam_id, cam,
+            person, is_known, preview_url, face_id, preloaded_bytes,
+        )
+    ]
+    if ARCHIVE_ENABLED and AUTO_SAVE_DVR_CLIP and not is_dup \
+            and code in ("1", "3", "4", "5", "6") and cam_id and dt:
+        tasks.append(_auto_save_dvr_bg(
+            ev_uuid, code, detail, door, obj_id, dt, cam_id, person, is_known,
+        ))
+    await asyncio.gather(*tasks, return_exceptions=True)
 
 
 def _known_nearby(obj_id, ev_ts, batch, all_events, idx=None):
@@ -2484,15 +2554,18 @@ async def poll_plog():
 
 
 async def plog_loop():
+    next_at = time.monotonic()
     while True:
+        started = time.monotonic()
         try:
             await poll_plog()
         except Exception:
             log.exception("plog loop error")
-        if _fast_poll_until and time.time() < _fast_poll_until:
-            await asyncio.sleep(2.5)
-        else:
-            await asyncio.sleep(PLOG_POLL_INTERVAL)
+        interval = 2.5 if (_fast_poll_until and time.time() < _fast_poll_until) else PLOG_POLL_INTERVAL
+        # дедлайн от старта итерации, а не от её окончания: при таймауте
+        # сетевого запроса интервал не удваивается
+        next_at = max(next_at + interval, started + 1.0)
+        await asyncio.sleep(max(0.0, next_at - time.monotonic()))
 
 
 # ---------------------------------------------------------------------------
