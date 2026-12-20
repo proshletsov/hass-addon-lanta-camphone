@@ -11,7 +11,7 @@ FFMPEG = os.environ.get("FFMPEG_PATH", "ffmpeg")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("lanta-proxy")
 
-VERSION = "2.7.3"
+VERSION = "2.7.4"
 
 api_ssl = ssl.create_default_context()
 
@@ -30,6 +30,7 @@ FLAT_CFG = os.environ.get("LANTA_FLAT_ID", "").strip()
 REFRESH_INT = int(os.environ.get("TOKEN_REFRESH_INTERVAL", "5400"))
 PORT = int(os.environ.get("PORT", "8199"))
 STATE_FILE = "/data/lanta_auth.json"
+GUEST_MODE_FILE = "/data/lanta_guest_mode.json"
 
 # MQTT / домофон
 MQTT_HOST = os.environ.get("MQTT_HOST", "").strip()
@@ -206,6 +207,36 @@ def parse_dt(s) -> "datetime | None":
         return None
 
 
+guest_mode = {"mode": None, "until": ""}
+
+
+def load_guest_mode():
+    global guest_mode
+    if os.path.exists(GUEST_MODE_FILE):
+        try:
+            with open(GUEST_MODE_FILE, "r", encoding="utf-8") as f:
+                d = json.load(f)
+            if isinstance(d, dict) and d.get("mode") in (None, "1h", "3h"):
+                guest_mode = {"mode": d.get("mode"), "until": str(d.get("until") or "")}
+        except Exception as e:
+            log.warning("guest_mode read error: %s", e)
+    return guest_mode
+
+
+def save_guest_mode(mode, until=""):
+    global guest_mode
+    guest_mode = {"mode": mode, "until": until if mode else ""}
+    try:
+        os.makedirs("/data", exist_ok=True)
+        with open(GUEST_MODE_FILE, "w", encoding="utf-8") as f:
+            json.dump(guest_mode, f, ensure_ascii=False)
+    except Exception as e:
+        log.warning("guest_mode write error: %s", e)
+
+
+load_guest_mode()
+
+
 def _detailx(ev: dict) -> dict:
     dx = ev.get("detailX")
     return dx if isinstance(dx, dict) else {}
@@ -359,20 +390,34 @@ async def guest_access(request):
             status=400,
         )
 
-    now_msk = datetime.now(MSK)
-
     if request.method == "POST":
         body = await _read_input(request) if request.can_read_body else {}
         enable = body.get("enable", True)
         if isinstance(enable, str):
             enable = enable.lower() not in ("false", "0", "off", "no")
-        target = now_msk + (timedelta(hours=1) if enable else timedelta(seconds=-5))
-        dt_str = target.strftime("%Y-%m-%d %H:%M:%S")
-        payload = {"flatId": str(flat_id), "settings": {"autoOpen": dt_str}}
-        st, d = await api_post("/api/address/intercom", payload)
-    else:
-        st, d = await api_post("/api/address/intercom", {"flatId": str(flat_id)})
+        hours_raw = body.get("hours", request.query.get("hours", 1))
+        try:
+            hours = int(hours_raw)
+        except Exception:
+            hours = 1
+        if hours not in (1, 3):
+            return web.json_response(
+                {"is_active": False, "error": "hours must be 1 or 3"},
+                status=400,
+            )
+        verified, actual_auto, st = await set_guest_access(hours, bool(enable))
+        data = door_state.get("settings") or {}
+        auto_str = str(data.get("autoOpen") or actual_auto or "")
+        return web.json_response({
+            "is_active": _guest_active(data) if data else bool(verified),
+            "autoOpen": auto_str,
+            "flatId": str(flat_id),
+            "status": st,
+            "verified": bool(verified),
+            "hours": hours,
+        })
 
+    st, d = await api_post("/api/address/intercom", {"flatId": str(flat_id)})
     data = d.get("data", {}) if isinstance(d, dict) else {}
     auto_str = data.get("autoOpen", "") if isinstance(data, dict) else ""
     is_active = False
@@ -2582,6 +2627,21 @@ def _guest_active(s: dict) -> bool:
         return False
 
 
+def _guest_mode(s: dict):
+    auto = str(s.get("autoOpen") or "")
+    dt = parse_dt(auto)
+    if not dt or dt <= datetime.now(MSK):
+        if guest_mode.get("mode"):
+            save_guest_mode(None)
+        return None
+    if guest_mode.get("mode") and guest_mode.get("until") == auto:
+        return guest_mode["mode"]
+    rem = (dt - datetime.now(MSK)).total_seconds()
+    mode = "3h" if rem > 3600 else "1h"
+    save_guest_mode(mode, auto)
+    return mode
+
+
 async def set_intercom(key: str, val: str) -> bool:
     flat = await get_flat_id_cached()
     if not flat:
@@ -2593,6 +2653,60 @@ async def set_intercom(key: str, val: str) -> bool:
     except Exception as e:
         log.error("set_intercom error: %s", e)
         return False
+
+
+async def set_guest_access(hours: int = 1, enable: bool = True):
+    """Ставит autoOpen на сервере и проверяет фактический ответ GET-запросом."""
+    flat = await get_flat_id_cached()
+    if not flat:
+        return False, "", -1
+    now = datetime.now(MSK)
+    target = now + (timedelta(hours=hours) if enable else timedelta(seconds=-5))
+    dt_str = target.strftime("%Y-%m-%d %H:%M:%S")
+    st, _ = await api_post(
+        "/api/address/intercom",
+        {"flatId": flat, "settings": {"autoOpen": dt_str}},
+    )
+    if st != 200:
+        log.warning("set_guest_access hours=%s enable=%s -> status %s", hours, enable, st)
+        return False, dt_str, st
+
+    # контрольная проверка: читаем реальное состояние с сервера LanTa
+    vst, vd = await api_post("/api/address/intercom", {"flatId": flat})
+    data = vd.get("data") if isinstance(vd, dict) else None
+    if vst != 200 or not isinstance(data, dict):
+        log.warning("set_guest_access verify failed: GET status %s", vst)
+        return False, dt_str, st
+    door_state["settings"] = data
+
+    auto = str(data.get("autoOpen") or "")
+    exp = parse_dt(auto)
+    if enable:
+        verified = bool(
+            exp
+            and exp > datetime.now(MSK)
+            and abs((exp - target).total_seconds()) <= 120
+        )
+    else:
+        verified = not (exp and exp > datetime.now(MSK))
+
+    if verified:
+        if enable:
+            save_guest_mode("3h" if hours == 3 else "1h", auto)
+        else:
+            save_guest_mode(None)
+    else:
+        log.warning(
+            "set_guest_access server mismatch hours=%s enable=%s target=%s actual=%s",
+            hours, enable, dt_str, auto or "-",
+        )
+
+    log.info(
+        "set_guest_access hours=%s enable=%s -> status %s server_autoOpen=%s verified=%s",
+        hours, enable, st, auto or "-", verified,
+    )
+    await publish_switches()
+    return verified, auto, st
 
 
 DOOR_ALIAS = {
@@ -2642,14 +2756,14 @@ async def publish_switches():
         return
     root = f"lanta/{flat}"
     s = door_state.get("settings") or {}
-    await mqtt_publish(f"{root}/switch/guest_access/state", "ON" if _guest_active(s) else "OFF", retain=True)
+    mode = _guest_mode(s)
     auto = str(s.get("autoOpen") or "")
     dt = parse_dt(auto)
-    await mqtt_publish(
-        f"{root}/switch/guest_access/attributes",
-        json.dumps({"auto_open": auto, "auto_open_until": dt.isoformat() if dt else ""}, ensure_ascii=False),
-        retain=True,
-    )
+    attrs = json.dumps({"auto_open": auto, "auto_open_until": dt.isoformat() if dt else ""}, ensure_ascii=False)
+    await mqtt_publish(f"{root}/switch/guest_access/state", "ON" if mode == "1h" else "OFF", retain=True)
+    await mqtt_publish(f"{root}/switch/guest_access/attributes", attrs, retain=True)
+    await mqtt_publish(f"{root}/switch/guest_access_3h/state", "ON" if mode == "3h" else "OFF", retain=True)
+    await mqtt_publish(f"{root}/switch/guest_access_3h/attributes", attrs, retain=True)
     await mqtt_publish(f"{root}/switch/cms/state", "ON" if s.get("CMS") == "t" else "OFF", retain=True)
     await mqtt_publish(f"{root}/switch/voip/state", "ON" if s.get("VoIP") == "t" else "OFF", retain=True)
     await mqtt_publish(f"{root}/switch/allow_door_code/state", "ON" if s.get("allowDoorCode") == "t" else "OFF", retain=True)
@@ -2724,6 +2838,7 @@ async def publish_discovery(client, flat: str):
 
     configs = {
         f"homeassistant/switch/{uid}/guest_access/config": sw("Гостевой доступ (1 час)", "guest_access", "mdi:account-clock-outline"),
+        f"homeassistant/switch/{uid}/guest_access_3h/config": sw("Гостевой доступ (3 часа)", "guest_access_3h", "mdi:account-clock-outline"),
         f"homeassistant/switch/{uid}/cms/config": sw("Трубка в квартире (КМС)", "cms", "mdi:phone-classic"),
         f"homeassistant/switch/{uid}/voip/config": sw("Видеозвонки в приложение", "voip", "mdi:video"),
         f"homeassistant/switch/{uid}/allow_door_code/config": sw("Вход по коду", "allow_door_code", "mdi:numeric"),
@@ -2752,6 +2867,9 @@ async def publish_discovery(client, flat: str):
         },
     }
     configs[f"homeassistant/switch/{uid}/guest_access/config"]["json_attributes_topic"] = f"{root}/switch/guest_access/attributes"
+    cfg_3h = configs[f"homeassistant/switch/{uid}/guest_access_3h/config"]
+    cfg_3h["object_id"] = "domofon_lanta_gostevoi_dostup_3_chasa"
+    cfg_3h["json_attributes_topic"] = f"{root}/switch/guest_access_3h/attributes"
     for topic, cfg in configs.items():
         await client.publish(topic, json.dumps(cfg, ensure_ascii=False), qos=1, retain=True)
     log.info("MQTT discovery published (%s entities) for flat %s", len(configs), flat)
@@ -2769,10 +2887,9 @@ async def handle_command(topic: str, payload):
     on = p in ("ON", "1", "TRUE", "OPEN")
 
     if topic.endswith("/switch/guest_access/set"):
-        now = datetime.now(MSK)
-        target = now + (timedelta(hours=1) if on else timedelta(seconds=-5))
-        await set_intercom("autoOpen", target.strftime("%Y-%m-%d %H:%M:%S"))
-        await poll_intercom()
+        await set_guest_access(1, on)
+    elif topic.endswith("/switch/guest_access_3h/set"):
+        await set_guest_access(3, on)
     elif topic.endswith("/switch/cms/set"):
         await set_intercom("CMS", "t" if on else "f")
         await poll_intercom()
