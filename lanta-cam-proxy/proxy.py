@@ -11,7 +11,7 @@ FFMPEG = os.environ.get("FFMPEG_PATH", "ffmpeg")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("lanta-proxy")
 
-VERSION = "2.7.4"
+VERSION = "2.7.5"
 
 api_ssl = ssl.create_default_context()
 
@@ -208,6 +208,7 @@ def parse_dt(s) -> "datetime | None":
 
 
 guest_mode = {"mode": None, "until": ""}
+guest_req_seq = 0
 
 
 def load_guest_mode():
@@ -2655,11 +2656,56 @@ async def set_intercom(key: str, val: str) -> bool:
         return False
 
 
+def _guest_target_matches(data: dict, hours: int, enable: bool, target: datetime) -> bool:
+    exp = parse_dt(str(data.get("autoOpen") or ""))
+    if enable:
+        return bool(exp and exp > datetime.now(MSK) and abs((exp - target).total_seconds()) <= 15)
+    return not (exp and exp > datetime.now(MSK))
+
+
+async def _verify_guest_access(seq: int, hours: int, enable: bool, target: datetime, dt_str: str, st: int):
+    """Фоновая проверка: LanTa применяет autoOpen с задержкой до ~1 минуты."""
+    flat = await get_flat_id_cached()
+    last_auto = ""
+    for _ in range(30):  # до ~2 минут
+        await asyncio.sleep(4)
+        if seq != guest_req_seq or not flat:
+            return
+        vst, vd = await api_post("/api/address/intercom", {"flatId": flat})
+        data = vd.get("data") if isinstance(vd, dict) else None
+        if vst != 200 or not isinstance(data, dict):
+            continue
+        last_auto = str(data.get("autoOpen") or "")
+        if not _guest_target_matches(data, hours, enable, target):
+            continue
+        if seq != guest_req_seq:
+            return
+        door_state["settings"] = data
+        if enable:
+            save_guest_mode("3h" if hours == 3 else "1h", last_auto)
+        else:
+            save_guest_mode(None)
+        log.info(
+            "set_guest_access verified: hours=%s enable=%s status=%s server_autoOpen=%s",
+            hours, enable, st, last_auto or "-",
+        )
+        await publish_switches()
+        return
+    if seq == guest_req_seq:
+        log.warning(
+            "set_guest_access verify timeout: hours=%s enable=%s target=%s actual=%s",
+            hours, enable, dt_str, last_auto or "-",
+        )
+
+
 async def set_guest_access(hours: int = 1, enable: bool = True):
     """Ставит autoOpen на сервере и проверяет фактический ответ GET-запросом."""
+    global guest_req_seq
     flat = await get_flat_id_cached()
     if not flat:
         return False, "", -1
+    guest_req_seq += 1
+    seq = guest_req_seq
     now = datetime.now(MSK)
     target = now + (timedelta(hours=hours) if enable else timedelta(seconds=-5))
     dt_str = target.strftime("%Y-%m-%d %H:%M:%S")
@@ -2671,42 +2717,31 @@ async def set_guest_access(hours: int = 1, enable: bool = True):
         log.warning("set_guest_access hours=%s enable=%s -> status %s", hours, enable, st)
         return False, dt_str, st
 
-    # контрольная проверка: читаем реальное состояние с сервера LanTa
+    # первичная проверка: если сервер применил сразу — фиксируем; иначе ждём в фоне
     vst, vd = await api_post("/api/address/intercom", {"flatId": flat})
     data = vd.get("data") if isinstance(vd, dict) else None
-    if vst != 200 or not isinstance(data, dict):
-        log.warning("set_guest_access verify failed: GET status %s", vst)
-        return False, dt_str, st
-    door_state["settings"] = data
-
-    auto = str(data.get("autoOpen") or "")
-    exp = parse_dt(auto)
-    if enable:
-        verified = bool(
-            exp
-            and exp > datetime.now(MSK)
-            and abs((exp - target).total_seconds()) <= 120
-        )
+    if vst == 200 and isinstance(data, dict):
+        door_state["settings"] = data
+        auto = str(data.get("autoOpen") or "")
+        if _guest_target_matches(data, hours, enable, target):
+            if enable:
+                save_guest_mode("3h" if hours == 3 else "1h", auto)
+            else:
+                save_guest_mode(None)
+            log.info(
+                "set_guest_access verified: hours=%s enable=%s status=%s server_autoOpen=%s",
+                hours, enable, st, auto or "-",
+            )
+            await publish_switches()
+            return True, auto, st
     else:
-        verified = not (exp and exp > datetime.now(MSK))
-
-    if verified:
-        if enable:
-            save_guest_mode("3h" if hours == 3 else "1h", auto)
-        else:
-            save_guest_mode(None)
-    else:
-        log.warning(
-            "set_guest_access server mismatch hours=%s enable=%s target=%s actual=%s",
-            hours, enable, dt_str, auto or "-",
-        )
-
+        auto = ""
     log.info(
-        "set_guest_access hours=%s enable=%s -> status %s server_autoOpen=%s verified=%s",
-        hours, enable, st, auto or "-", verified,
+        "set_guest_access accepted: hours=%s enable=%s status=%s target=%s, waiting for server...",
+        hours, enable, st, dt_str,
     )
-    await publish_switches()
-    return verified, auto, st
+    asyncio.create_task(_verify_guest_access(seq, hours, enable, target, dt_str, st))
+    return False, auto, st
 
 
 DOOR_ALIAS = {
