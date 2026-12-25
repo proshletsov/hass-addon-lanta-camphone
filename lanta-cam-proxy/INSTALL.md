@@ -1,14 +1,15 @@
-# Lanta Camera Proxy v2.7.6 — Установка и настройка
+# Lanta Camera Proxy v2.7.7 — Установка и настройка
 
 Надстройка Home Assistant для камер и домофонов провайдера **ЛанТа** (`mobile.lanta-net.ru`).
-Версия **2.7.6** — багфикс-релиз: устойчивые MQTT-реконнекты, валидация и защита веб-эндпоинтов,
+Версия **2.7.7** — патч безопасности: `/dvr_clip` защищён при включённом `api_token` (как и
+остальные привилегированные эндпоинты). Версия **2.7.6** — багфикс-релиз: устойчивые MQTT-реконнекты, валидация и защита веб-эндпоинтов,
 опциональный `api_token`, атомарные записи состояния. Интеграция домофона через **MQTT Auto-Discovery**
 (устройство «Домофон LanTa» появляется в Home Assistant автоматически, без правки
 `configuration.yaml`), MPEG-TS `/ts/{id}` для go2rtc и прямой HLS-прокси `/stream/...`,
 архив фото/логов, авто-сохранение 15-сек DVR-клипов и страница `/archive`.
 
 > Этот файл — краткое руководство по установке. Полное описание (все опции, эндпоинты,
-> архив, диагностика, история изменений 2.5.1 → 2.7.6) — в [DOCS.md](DOCS.md).
+> архив, диагностика, история изменений 2.5.1 → 2.7.7) — в [DOCS.md](DOCS.md).
 
 ---
 
@@ -202,7 +203,7 @@ actions:
 | `/debug_api` | GET | Диагностика API (`houseId`, `flatId`). |
 
 > Если задана опция `api_token`, привилегированные эндпоинты (`/open_door`, `/guest_access`,
-> `/auth/tok`, `/auth/req`, `/auth/chk`, `/refresh`, `/debug_api`, `/door_events`, `/people*`,
+> `/auth/tok`, `/auth/req`, `/auth/chk`, `/dvr_clip`, `/refresh`, `/debug_api`, `/door_events`, `/people*`,
 > `/archive*`, `/face_img/*`, `/unknown_img/*`, `/event_preview`) требуют заголовок
 > `Authorization: Bearer <token>`, `X-API-Key: <token>` или валидную cookie `lanta_api_session`.
 > Для входа из браузера откройте страницу (`/people`, `/archive`, `/auth`, `/door_events`) с

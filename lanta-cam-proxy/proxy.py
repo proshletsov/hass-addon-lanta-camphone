@@ -12,7 +12,7 @@ FFMPEG = os.environ.get("FFMPEG_PATH", "ffmpeg")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("lanta-proxy")
 
-VERSION = "2.7.6"
+VERSION = "2.7.7"
 
 api_ssl = ssl.create_default_context()
 
@@ -3402,6 +3402,7 @@ async def on_stop(app):
 PROTECTED_PATH_PREFIXES = (
     "/open_door",
     "/guest_access",
+    "/dvr_clip",
     "/auth/tok",
     "/auth/req",
     "/auth/chk",
