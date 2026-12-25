@@ -1,4 +1,4 @@
-import asyncio, glob, hmac, html, json, logging, os, re, shutil, socket, ssl, tempfile, time, uuid
+import asyncio, glob, hashlib, hmac, html, json, logging, os, re, shutil, signal, socket, ssl, tempfile, time, uuid
 import urllib.parse
 from bisect import bisect_left, bisect_right
 from collections import deque
@@ -9,10 +9,11 @@ from aiohttp import web
 from aiohttp.abc import AbstractResolver
 
 FFMPEG = os.environ.get("FFMPEG_PATH", "ffmpeg")
+FFMPEG_BG_SEM = asyncio.Semaphore(3)
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("lanta-proxy")
 
-VERSION = "2.7.7"
+VERSION = "2.8.0"
 
 api_ssl = ssl.create_default_context()
 
@@ -30,10 +31,17 @@ HOUSE_CFG = os.environ.get("LANTA_HOUSE_ID", "").strip()
 FLAT_CFG = os.environ.get("LANTA_FLAT_ID", "").strip()
 API_TOKEN = os.environ.get("API_TOKEN", "").strip()
 API_COOKIE_NAME = "lanta_api_session"
+API_SESSION_TTL = 30 * 24 * 60 * 60
 REFRESH_INT = int(os.environ.get("TOKEN_REFRESH_INTERVAL", "5400"))
 PORT = int(os.environ.get("PORT", "8199"))
-STATE_FILE = "/data/lanta_auth.json"
-GUEST_MODE_FILE = "/data/lanta_guest_mode.json"
+DATA_DIR = os.environ.get("LANTA_DATA_DIR", "/data").rstrip("/") or "/data"
+STATE_FILE = f"{DATA_DIR}/lanta_auth.json"
+GUEST_MODE_FILE = f"{DATA_DIR}/lanta_guest_mode.json"
+WATERMARK_FILE = (
+    "/data/plog_watermark.json"
+    if DATA_DIR == "/data"
+    else f"{DATA_DIR}/plog_watermark.json"
+)
 
 # MQTT / домофон
 MQTT_HOST = os.environ.get("MQTT_HOST", "").strip()
@@ -48,7 +56,7 @@ INTERCOM_POLL_INTERVAL = int(os.environ.get("INTERCOM_POLL_INTERVAL", "30"))
 # Архив фото/логов событий — опции читаются напрямую из /data/options.json
 def _load_options() -> dict:
     try:
-        with open("/data/options.json", "r", encoding="utf-8") as f:
+        with open(f"{DATA_DIR}/options.json", "r", encoding="utf-8") as f:
             return json.load(f)
     except Exception:
         return {}
@@ -153,11 +161,11 @@ def _safe_face_path(base_dir: str, fid: str) -> str:
 # ---------------------------------------------------------------------------
 # База имён людей (faces / keys / phones)
 # ---------------------------------------------------------------------------
-PEOPLE_FILE = "/data/lanta_people.json"
-FACES_IMG_DIR = "/data/faces_img"
+PEOPLE_FILE = f"{DATA_DIR}/lanta_people.json"
+FACES_IMG_DIR = f"{DATA_DIR}/faces_img"
 os.makedirs(FACES_IMG_DIR, exist_ok=True)
-UNKNOWN_FACES_FILE = "/data/unknown_faces.json"
-UNKNOWN_IMG_DIR = "/data/unknown_img"
+UNKNOWN_FACES_FILE = f"{DATA_DIR}/unknown_faces.json"
+UNKNOWN_IMG_DIR = f"{DATA_DIR}/unknown_img"
 os.makedirs(UNKNOWN_IMG_DIR, exist_ok=True)
 people = {"faces": {}, "keys": {}, "phones": {}}
 unknown_faces = {}   # faceId -> {face_id, uuid, date, door, img}
@@ -227,6 +235,7 @@ last_known_door = {}      # objectId -> timestamp последнего прох�
 last_unknown_door = {}    # objectId -> timestamp последнего НЕИЗВЕСТНОГО лица на этой двери
 token_status = {"valid": None, "reason": ""}
 _plog_initialized = False
+plog_watermark = {"last_uuid": "", "last_ts": 0, "day": ""}
 _mqtt_subscribed_flat = ""
 _mqtt_switch_cache = {}
 _fast_poll_until = 0.0          # до этого момента plog опрашивается в быстром режиме (звонок)
@@ -267,6 +276,59 @@ def _event_sort_key(ev: dict):
     return (str(ev.get("date") or ""), str(ev.get("uuid") or ""))
 
 
+def _event_epoch(ev: dict) -> int:
+    dt = parse_dt(ev.get("date"))
+    return int(dt.timestamp()) if dt else 0
+
+
+def load_plog_watermark() -> bool:
+    global plog_watermark
+    if not os.path.exists(WATERMARK_FILE):
+        return False
+    try:
+        with open(WATERMARK_FILE, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        if not isinstance(d, dict):
+            return False
+        last_uuid = str(d.get("last_uuid") or "")
+        try:
+            last_ts = int(d.get("last_ts") or 0)
+        except (TypeError, ValueError):
+            last_ts = 0
+        day = str(d.get("day") or "")
+        if not last_uuid and last_ts <= 0:
+            return False
+        plog_watermark = {"last_uuid": last_uuid, "last_ts": last_ts, "day": day}
+        door_state["last_uuid"] = last_uuid
+        log.info(
+            "plog watermark loaded: day=%s last_uuid=%s last_ts=%s",
+            day, last_uuid, last_ts,
+        )
+        return True
+    except Exception as e:
+        log.warning("plog watermark read error: %s", e)
+        return False
+
+
+def save_plog_watermark() -> bool:
+    try:
+        _atomic_write_json(WATERMARK_FILE, plog_watermark)
+        return True
+    except Exception as e:
+        log.warning("plog watermark write error: %s", e)
+        return False
+
+
+def _set_plog_watermark(ev: dict, day: str, persist: bool = True):
+    global plog_watermark
+    last_uuid = str(ev.get("uuid") or "")
+    last_ts = _event_epoch(ev)
+    plog_watermark = {"last_uuid": last_uuid, "last_ts": last_ts, "day": day}
+    door_state["last_uuid"] = last_uuid
+    if persist:
+        save_plog_watermark()
+
+
 guest_mode = {"mode": None, "until": ""}
 guest_req_seq = 0
 _guest_lock = asyncio.Lock()
@@ -295,6 +357,7 @@ def save_guest_mode(mode, until=""):
 
 
 load_guest_mode()
+_plog_initialized = load_plog_watermark()
 
 
 def _detailx(ev: dict) -> dict:
@@ -332,6 +395,31 @@ def _parse_int(value, name: str = "value", default=None, min_value=None, max_val
     if max_value is not None and num > max_value:
         raise web.HTTPBadRequest(text=f"invalid {name}")
     return num
+
+
+def _ffmpeg_env():
+    return {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+
+
+def _kill_process_group(proc):
+    if proc is None or proc.returncode is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+
+
+async def _terminate_ffmpeg(proc):
+    _kill_process_group(proc)
+    if proc is not None and proc.returncode is None:
+        try:
+            await proc.wait()
+        except Exception:
+            pass
 
 
 PHONE_KEYS = {"phone", "userphone", "phonenumber", "mobilephone", "mobile", "phonestr"}
@@ -843,6 +931,8 @@ async def proxy_ts(request):
         *cmd,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.DEVNULL,
+        env=_ffmpeg_env(),
+        start_new_session=True,
     )
     try:
         while chunk := await proc.stdout.read(32768):
@@ -850,9 +940,7 @@ async def proxy_ts(request):
     except Exception:
         pass
     finally:
-        if proc.returncode is None:
-            proc.kill()
-            await proc.wait()
+        await _terminate_ffmpeg(proc)
     return resp
 
 
@@ -892,22 +980,24 @@ async def download_dvr_clip(cam_id, start_ts: int, duration_sec: int, out_path: 
     cmd = [FFMPEG, "-y", "-hide_banner", "-loglevel", "error",
            "-i", m3u8_url, "-c", "copy", "-movflags", "+faststart", out_path]
     proc = None
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            *cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
-        await asyncio.wait_for(proc.communicate(), timeout=40)
-    except asyncio.TimeoutError:
-        log.warning("dvr clip ffmpeg timeout: %s", redact_url(m3u8_url))
-        if proc is not None and proc.returncode is None:
-            try:
-                proc.kill()
-                await proc.wait()
-            except Exception:
-                pass
-        return False
-    except Exception as e:
-        log.warning("dvr clip ffmpeg error: %s", e)
-        return False
+    async with FFMPEG_BG_SEM:
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
+                env=_ffmpeg_env(),
+                start_new_session=True,
+            )
+            await asyncio.wait_for(proc.communicate(), timeout=40)
+        except asyncio.TimeoutError:
+            log.warning("dvr clip ffmpeg timeout: %s", redact_url(m3u8_url))
+            await _terminate_ffmpeg(proc)
+            return False
+        except Exception as e:
+            log.warning("dvr clip ffmpeg error: %s", e)
+            await _terminate_ffmpeg(proc)
+            return False
     if proc is not None and proc.returncode != 0:
         log.warning("dvr clip ffmpeg exit code %s: %s", proc.returncode, redact_url(m3u8_url))
         return False
@@ -1953,22 +2043,24 @@ async def grab_cam_jpeg(cam: dict) -> bytes:
            "-i", link, "-frames:v", "1", "-q:v", "3",
            "-f", "image2pipe", "-vcodec", "mjpeg", "-"]
     proc = None
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
-        out, _ = await asyncio.wait_for(proc.communicate(), timeout=8)
-    except asyncio.TimeoutError:
-        log.warning("grab_cam_jpeg ffmpeg timeout: %s", redact_url(link))
-        if proc is not None and proc.returncode is None:
-            try:
-                proc.kill()
-                await proc.wait()
-            except Exception:
-                pass
-        return b""
-    except Exception as e:
-        log.warning("grab_cam_jpeg ffmpeg error: %s", e)
-        return b""
+    async with FFMPEG_BG_SEM:
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+                env=_ffmpeg_env(),
+                start_new_session=True,
+            )
+            out, _ = await asyncio.wait_for(proc.communicate(), timeout=8)
+        except asyncio.TimeoutError:
+            log.warning("grab_cam_jpeg ffmpeg timeout: %s", redact_url(link))
+            await _terminate_ffmpeg(proc)
+            return b""
+        except Exception as e:
+            log.warning("grab_cam_jpeg ffmpeg error: %s", e)
+            await _terminate_ffmpeg(proc)
+            return b""
     if out and len(out) > 1000 and out[:2] == b"\xff\xd8":
         return out
     return b""
@@ -2003,22 +2095,24 @@ async def grab_dvr_jpeg(cam_id, cam: dict, event_ts: int) -> bytes:
            "-i", m3u8_url, "-frames:v", "1", "-q:v", "3",
            "-f", "image2pipe", "-vcodec", "mjpeg", "-"]
     proc = None
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
-        out, _ = await asyncio.wait_for(proc.communicate(), timeout=8)
-    except asyncio.TimeoutError:
-        log.warning("grab_dvr_jpeg ffmpeg timeout: %s", redact_url(m3u8_url))
-        if proc is not None and proc.returncode is None:
-            try:
-                proc.kill()
-                await proc.wait()
-            except Exception:
-                pass
-        return b""
-    except Exception as e:
-        log.warning("grab_dvr_jpeg ffmpeg error: %s", e)
-        return b""
+    async with FFMPEG_BG_SEM:
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+                env=_ffmpeg_env(),
+                start_new_session=True,
+            )
+            out, _ = await asyncio.wait_for(proc.communicate(), timeout=8)
+        except asyncio.TimeoutError:
+            log.warning("grab_dvr_jpeg ffmpeg timeout: %s", redact_url(m3u8_url))
+            await _terminate_ffmpeg(proc)
+            return b""
+        except Exception as e:
+            log.warning("grab_dvr_jpeg ffmpeg error: %s", e)
+            await _terminate_ffmpeg(proc)
+            return b""
     if out and len(out) > 1000 and out[:2] == b"\xff\xd8":
         return out
     return b""
@@ -2773,15 +2867,16 @@ async def poll_plog():
     day = now.strftime("%Y-%m-%d")
     events = await fetch_plog(flat, day)
 
-    # Первый запуск: инициализируем last_uuid, не рассылая старые события
+    # Первый запуск без сохранённого watermark: фиксируем самый свежий event,
+    # не рассылая старые события.
     if not _plog_initialized:
         if events:
-            door_state["last_uuid"] = events[0].get("uuid")
+            _set_plog_watermark(events[0], day)
         else:
             yday = (now - timedelta(days=1)).strftime("%Y-%m-%d")
             yev = await fetch_plog(flat, yday)
             if yev:
-                door_state["last_uuid"] = yev[0].get("uuid")
+                _set_plog_watermark(yev[0], yday)
                 events = yev
         _plog_initialized = True
         log.info("plog initialized: day=%s last_uuid=%s events=%d recent_events=%d",
@@ -2798,13 +2893,33 @@ async def poll_plog():
     if not events:
         return
 
-    newest_uuid = events[0].get("uuid")
-    last_uuid = door_state.get("last_uuid", "")
+    last_uuid = door_state.get("last_uuid") or plog_watermark.get("last_uuid") or ""
+    try:
+        last_ts = int(plog_watermark.get("last_ts") or 0)
+    except (TypeError, ValueError):
+        last_ts = 0
     new_events = []
-    for ev in events:
-        if ev.get("uuid") == last_uuid:
-            break
-        new_events.append(ev)
+    last_uuid_found = False
+    if last_uuid:
+        for ev in events:
+            if str(ev.get("uuid") or "") == last_uuid:
+                last_uuid_found = True
+                break
+            new_events.append(ev)
+    if not last_uuid_found:
+        if last_ts > 0:
+            # Журнал усечён/хранит только часть дня: не переигрываем всё,
+            # берём только события новее сохранённого watermark.
+            new_events = [ev for ev in events if _event_epoch(ev) > last_ts]
+        elif last_uuid:
+            log.warning(
+                "plog watermark uuid %s not found and last_ts missing; skip replay",
+                last_uuid,
+            )
+            new_events = []
+        else:
+            # Валидного watermark ещё не было (например, первый опрос был пустым).
+            new_events = list(events)
 
     if new_events:
         merged = list(door_state.get("events", [])) + [dict(e) for e in new_events]
@@ -2814,9 +2929,10 @@ async def poll_plog():
         merged.sort(key=_event_sort_key, reverse=True)
         door_state["events"] = merged[:300]
     if new_events:
+        newest_event = new_events[0]
         new_events.reverse()  # обрабатываем от старых к новым
         await process_events(events, new_events)
-    door_state["last_uuid"] = newest_uuid
+        _set_plog_watermark(newest_event, day)
 
 
 async def plog_loop():
@@ -3424,14 +3540,22 @@ def _is_protected_path(path: str) -> bool:
     return False
 
 
-def _request_api_token(request) -> str:
+def _header_api_token(request) -> str:
     auth = (request.headers.get("Authorization") or "").strip()
     if auth.lower().startswith("bearer "):
         return auth[7:].strip()
     api_key = (request.headers.get("X-API-Key") or "").strip()
     if api_key:
         return api_key
+    return ""
+
+
+def _cookie_api_token(request) -> str:
     return (request.cookies.get(API_COOKIE_NAME) or "").strip()
+
+
+def _request_api_token(request) -> str:
+    return _header_api_token(request) or _cookie_api_token(request)
 
 
 def _api_token_matches(value) -> bool:
@@ -3441,6 +3565,53 @@ def _api_token_matches(value) -> bool:
         return hmac.compare_digest(str(value).encode("utf-8"), API_TOKEN.encode("utf-8"))
     except Exception:
         return False
+
+
+def _session_signature(exp_ts: int) -> str:
+    return hmac.new(
+        API_TOKEN.encode("utf-8"),
+        str(exp_ts).encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def _make_api_session_cookie() -> str:
+    exp_ts = int(time.time()) + API_SESSION_TTL
+    return f"{exp_ts}.{_session_signature(exp_ts)}"
+
+
+def _verify_api_session_cookie(value) -> bool:
+    if not value or not API_TOKEN or not isinstance(value, str):
+        return False
+    try:
+        exp_raw, sig = value.split(".", 1)
+        exp_ts = int(exp_raw)
+    except (ValueError, AttributeError):
+        return False
+    if exp_ts < int(time.time()):
+        return False
+    try:
+        expected = _session_signature(exp_ts)
+        return hmac.compare_digest(sig.encode("utf-8"), expected.encode("utf-8"))
+    except Exception:
+        return False
+
+
+def _origin_referer_matches_host(request) -> bool:
+    host = (request.host or "").strip().lower()
+    if not host:
+        return False
+    origin = (request.headers.get("Origin") or "").strip()
+    referer = (request.headers.get("Referer") or "").strip()
+    if not origin and not referer:
+        return False
+    for value in (origin, referer):
+        if not value:
+            continue
+        netloc = urllib.parse.urlsplit(value).netloc.lower()
+        if not netloc or netloc != host:
+            return False
+    return True
 
 
 def _url_without_token(request) -> str:
@@ -3470,15 +3641,22 @@ async def security_middleware(request, handler):
                 )
                 resp.set_cookie(
                     API_COOKIE_NAME,
-                    API_TOKEN,
+                    _make_api_session_cookie(),
                     httponly=True,
                     samesite="Strict",
                     path="/",
+                    max_age=API_SESSION_TTL,
                 )
                 return _add_security_headers(resp)
         if _is_protected_path(request.path):
-            provided = _request_api_token(request)
-            if not _api_token_matches(provided):
+            header_token = _header_api_token(request)
+            used_cookie = False
+            if header_token:
+                authorized = _api_token_matches(header_token)
+            else:
+                authorized = _verify_api_session_cookie(_cookie_api_token(request))
+                used_cookie = authorized
+            if not authorized:
                 return _add_security_headers(
                     web.json_response(
                         {"ok": False, "error": "unauthorized"},
@@ -3486,6 +3664,14 @@ async def security_middleware(request, handler):
                         headers={"WWW-Authenticate": "Bearer"},
                     )
                 )
+            if used_cookie and request.method in ("POST", "PUT", "PATCH", "DELETE"):
+                if not _origin_referer_matches_host(request):
+                    return _add_security_headers(
+                        web.json_response(
+                            {"ok": False, "error": "invalid origin"},
+                            status=403,
+                        )
+                    )
     try:
         resp = await handler(request)
     except web.HTTPException as ex:

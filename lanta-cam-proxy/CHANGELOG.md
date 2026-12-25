@@ -1,5 +1,13 @@
 # Changelog
 
+## [2.8.0] — 2026-12-25
+
+- Persistent watermark `plog`: `/data/plog_watermark.json` (`last_uuid`, `last_ts`, `day`) загружается при старте и атомарно сохраняется с правами `0600`; `poll_plog()` не переигрывает уже обработанные события после рестарта и при усечении журнала.
+- Контроль `ffmpeg`: фоновые `download_dvr_clip`, `grab_cam_jpeg`, `grab_dvr_jpeg` ограничены семафором `FFMPEG_BG_SEM = asyncio.Semaphore(3)`; дочерние `ffmpeg` запускаются с минимальным окружением (`PATH` без `LANTA_TOKEN`/`MQTT_PASS`), `start_new_session=True` и завершением группы процессов через `os.killpg` при таймауте/остановке.
+- Безопасность cookie: `lanta_api_session` теперь подписанное значение `f"{exp_ts}.{hmac_hex}"` (HMAC-SHA256 от `API_TOKEN`, срок 30 дней); для мутирующих POST-запросов с cookie проверяется соответствие `Origin`/`Referer` заголовку `Host`.
+- Сборка и тесты: добавлен `build.yaml` с `amd64-base:3.20`/`aarch64-base:3.20`, в `Dockerfile` зафиксированы диапазоны `aiohttp>=3.10,<4` и `aiomqtt>=2.0,<3`; добавлен `tests/` на pytest (watermark, дедупликация, `redact_url`, path traversal, cookie/Origin, `/dvr_clip`); `smoke-lanta.sh` проверяет `build.yaml` и запускает pytest, если он установлен.
+- Синхронизирована версия 2.8.0 в конфигурации, коде и документации.
+
 ## [2.7.7] — 2026-12-25
 
 - Безопасность: эндпоинт `/dvr_clip` добавлен в `PROTECTED_PATH_PREFIXES` — при включённом `api_token` он защищён наравне с остальными привилегированными эндпоинтами (`Authorization: Bearer`, `X-API-Key` или cookie `lanta_api_session`).

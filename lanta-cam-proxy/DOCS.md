@@ -1,15 +1,21 @@
-# Lanta Camera Proxy — Документация (v2.7.7)
+# Lanta Camera Proxy — Документация (v2.8.0)
 
 Прокси-сервер для камер видеонаблюдения и домофонов провайдера **ЛанТа** (`mobile.lanta-net.ru`) с авторизацией по звонку или токену.
 
 Начиная с **2.5.1** поддерживается интеграция домофона через **MQTT Auto-Discovery**: устройство
 «Домофон LanTa» появляется в Home Assistant автоматически, без правки `configuration.yaml`.
 
-Версия **2.7.7** — патч безопасности: эндпоинт `/dvr_clip` добавлен в список защищаемых при включённом `api_token`; версия **2.7.6** — багфикс-релиз: устойчивые MQTT-реконнекты, безопасная валидация веб-эндпоинтов и файлов, опциональный `api_token`, атомарные записи состояния и исправления `plog`/фоновых задач. Ниже в разделе «Что нового» — полный список изменений от 2.5.1 до 2.7.7.
+Версия **2.8.0** — стабильность событий и эксплуатации: persistent watermark `plog`, семафор и изоляция окружения `ffmpeg`, подписанная сессионная cookie с проверкой `Origin`/`Referer`, `build.yaml`, pytest-тесты и обновлённый smoke. Версия **2.7.7** — патч безопасности: эндпоинт `/dvr_clip` добавлен в список защищаемых при включённом `api_token`; версия **2.7.6** — багфикс-релиз: устойчивые MQTT-реконнекты, безопасная валидация веб-эндпоинтов и файлов, опциональный `api_token`, атомарные записи состояния и исправления `plog`/фоновых задач. Ниже в разделе «Что нового» — полный список изменений от 2.5.1 до 2.8.0.
 
 ---
 
-## 0. Что нового (2.5.1 → 2.7.7)
+## 0. Что нового (2.5.1 → 2.8.0)
+
+**2.8.0**
+- Persistent watermark `plog` (`/data/plog_watermark.json`: `last_uuid`, `last_ts`, `day`): загрузка при старте, атомарное сохранение `0600`, защита от повторной обработки уведомлений/DVR-клипов после рестарта и при усечении журнала.
+- Контроль ресурсов `ffmpeg`: `FFMPEG_BG_SEM = asyncio.Semaphore(3)` для фоновых `download_dvr_clip`/`grab_cam_jpeg`/`grab_dvr_jpeg`; минимальное окружение (`PATH`), `start_new_session=True` и `os.killpg` при таймауте/остановке.
+- Сессионная cookie `lanta_api_session` стала подписанной: `exp_ts.hmac_hex` (HMAC-SHA256 от `API_TOKEN`, 30 дней); для мутирующих POST с cookie проверяется `Origin`/`Referer` на совпадение с `Host`.
+- Воспроизводимость: `build.yaml` (`amd64-base:3.20`, `aarch64-base:3.20`), фиксированные диапазоны `aiohttp>=3.10,<4` и `aiomqtt>=2.0,<3` в `Dockerfile`, каталог `tests/` на pytest; `smoke-lanta.sh` проверяет `build.yaml` и запускает pytest, если он установлен.
 
 **2.7.7**
 - Безопасность: эндпоинт `/dvr_clip` добавлен в `PROTECTED_PATH_PREFIXES` — при включённом `api_token` он требует `Authorization: Bearer`, `X-API-Key` или валидную cookie `lanta_api_session`.
@@ -91,7 +97,7 @@
 |----------|-----|-----------|----------|
 | `phone` | str? | `""` | Номер договора ЛанТа (`79001234567`). Можно ввести позже на `/auth`. |
 | `bearer_token` | str? | `""` | Готовый токен (UUID без `Bearer`), если не хотите вход по звонку. |
-| `api_token` | password? | `""` | Если задан, привилегированные HTTP-эндпоинты требуют `Authorization: Bearer <token>` или `X-API-Key: <token>`. Для входа в браузере откройте `?token=<API_TOKEN>` (или `?api_token=<API_TOKEN>`): установится HttpOnly SameSite=Strict cookie `lanta_api_session` и произойдёт редирект на тот же путь без токена в URL. Пусто — проверка отключена. |
+| `api_token` | password? | `""` | Если задан, привилегированные HTTP-эндпоинты требуют `Authorization: Bearer <token>` или `X-API-Key: <token>`. Для входа в браузере откройте `?token=<API_TOKEN>` (или `?api_token=<API_TOKEN>`): установится подписанная HttpOnly SameSite=Strict cookie `lanta_api_session` (30 дней) и произойдёт редирект на тот же путь без токена в URL. Пусто — проверка отключена. |
 | `house_id` | str? | `""` | ID дома (несколько через запятую). Оставьте пустым для автоопределения. |
 | `flat_id` | str? | `""` | ID квартиры. Оставьте пустым для автоопределения. |
 | `refresh_interval` | int | `5400` | Интервал обновления ссылок камер (сек). |
@@ -289,9 +295,10 @@ Assistant. Прямой HLS-прокси `/stream/{cam_id}/index.m3u8` сохр�
 > `/face_img/*`, `/unknown_img/*`, `/event_preview` требуют заголовок
 > `Authorization: Bearer <token>`, `X-API-Key: <token>` или валидную cookie `lanta_api_session`.
 > Для входа из обычного браузера откройте нужную страницу с `?token=<API_TOKEN>` (или
-> `?api_token=<API_TOKEN>`): на GET-запросе будет установлена HttpOnly SameSite=Strict cookie
-> `lanta_api_session` и выполнен редирект на тот же путь без токена в URL; дальнейшие GET/POST
-> (включая формы и скачивание архива) работают по cookie. Публичными остаются `/ts/*`,
+> `?api_token=<API_TOKEN>`): на GET-запросе будет установлена подписанная HttpOnly SameSite=Strict
+> cookie `lanta_api_session` (срок 30 дней) и выполнен редирект на тот же путь без токена в URL;
+> дальнейшие GET/POST (включая формы и скачивание архива) работают по cookie. Для мутирующих
+> POST-запросов с cookie проверяется совпадение `Origin`/`Referer` с `Host`. Публичными остаются `/ts/*`,
 > `/stream/*`, `/preview/*`, `/go2rtc.yaml`, `/health` (а также `/`, `/cameras`, `/auth` GET).
 
 ---

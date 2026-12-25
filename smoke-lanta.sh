@@ -72,6 +72,32 @@ if [ "$SRC" != "$ROOT" ]; then
   check_doc_version "$SRC/INSTALL.md" install
 fi
 
+# 2b. Воспроизводимость сборки: build.yaml с базовыми образами 3.20
+if [ -f "$SRC/build.yaml" ] && \
+   grep -q 'ghcr.io/home-assistant/amd64-base:3.20' "$SRC/build.yaml" && \
+   grep -q 'ghcr.io/home-assistant/aarch64-base:3.20' "$SRC/build.yaml"; then
+  ok "2b. build.yaml (amd64/aarch64 3.20)"
+else
+  fail "2b. build.yaml отсутствует или не содержит ghcr.io/home-assistant/{amd64,aarch64}-base:3.20"
+fi
+
+# 2c. pytest (если установлен)
+PYTEST_CMD=""
+if python3 -m pytest --version >/dev/null 2>&1; then
+  PYTEST_CMD="python3 -m pytest"
+elif [ -x "$VENV/bin/python" ] && "$VENV/bin/python" -m pytest --version >/dev/null 2>&1; then
+  PYTEST_CMD="$VENV/bin/python -m pytest"
+fi
+if [ -d "$ROOT/tests" ]; then
+  if [ -n "$PYTEST_CMD" ]; then
+    if $PYTEST_CMD -q "$ROOT/tests"; then ok "2c. pytest"; else fail "2c. pytest"; fi
+  else
+    skip "2c. pytest не установлен"
+  fi
+else
+  skip "2c. каталог tests/ отсутствует"
+fi
+
 if [ "$STATIC_ONLY" = 1 ]; then
   echo
   if [ "$FAILED" = 0 ]; then echo "ИТОГ: локальные проверки пройдены"; else echo "ИТОГ: есть FAIL — правка не готова"; fi
