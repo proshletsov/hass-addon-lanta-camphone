@@ -1,4 +1,7 @@
 configuration:
+  api_token:
+    name: API-токен (защита веб-эндпоинтов)
+    description: "Если задан, привилегированные HTTP-эндпоинты требуют Authorization: Bearer <token> или X-API-Key: <token>. Пусто — проверка отключена."
   archive_enabled:
     name: Сохранять фото и логи событий
     description: Включить архивирование фото и логов событий домофона.

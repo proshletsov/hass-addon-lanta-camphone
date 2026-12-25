@@ -1,11 +1,12 @@
 #!/usr/bin/with-contenv sh
 export LANTA_PHONE=$(jq -r '.phone // empty' /data/options.json)
 export LANTA_TOKEN=$(jq -r '.bearer_token // empty' /data/options.json)
+export API_TOKEN=$(jq -r '.api_token // empty' /data/options.json)
 export LANTA_HOUSE_ID=$(jq -r '.house_id // empty' /data/options.json)
 export LANTA_FLAT_ID=$(jq -r '.flat_id // empty' /data/options.json)
 export TOKEN_REFRESH_INTERVAL=$(jq -r '.refresh_interval // 5400' /data/options.json)
 export PORT=8199
-export PLOG_POLL_INTERVAL=$(jq -r '.plog_poll_interval // 7' /data/options.json)
+export PLOG_POLL_INTERVAL=$(jq -r '.plog_poll_interval // 5' /data/options.json)
 export DEDUP_WINDOW=$(jq -r '.dedup_window // 180' /data/options.json)
 
 # MQTT: если host не задан вручную — берём параметры брокера у Supervisor

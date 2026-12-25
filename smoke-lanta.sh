@@ -1,10 +1,22 @@
 #!/usr/bin/env bash
 # Локальный смоук lanta-cam-proxy: без HA, без docker, без реального LanTa-облака.
-# Использование: smoke-lanta.sh [/path/to/lanta-cam-proxy]
+# Использование: smoke-lanta.sh [--static] [/path/to/lanta-cam-proxy]
+# --static: только синтаксис/AST и проверка версий (без запуска сервера).
 # Код возврата 0 = все проверки прошли, 1 = есть FAIL.
 set -u
 
-SRC=${1:-/workspace/lanta-addon/lanta-cam-proxy}
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+STATIC_ONLY=0
+ARGS=()
+for arg in "$@"; do
+  case "$arg" in
+    --static) STATIC_ONLY=1 ;;
+    *) ARGS+=("$arg") ;;
+  esac
+done
+
+SRC=${ARGS[0]:-$SCRIPT_DIR/lanta-cam-proxy}
+ROOT=$SCRIPT_DIR
 PORT=${PORT:-18199}
 VENV=${VENV:-/tmp/opencode/venv-lanta}
 LOG=/tmp/opencode/smoke-lanta.log
@@ -16,10 +28,18 @@ skip() { printf 'SKIP %s\n' "$1"; }
 
 [ -f "$SRC/proxy.py" ] || { echo "нет $SRC/proxy.py"; exit 1; }
 
-# 1. Синтаксис Python
-if python3 -m py_compile "$SRC/proxy.py" 2>"$LOG.py"; then ok "1. py_compile"; else fail "1. py_compile: $(cat "$LOG.py")"; fi
+# 1. Синтаксис и AST Python (без записи __pycache__ в репозиторий)
+if python3 - "$SRC/proxy.py" <<'PY'
+import ast, sys
+path = sys.argv[1]
+with open(path, encoding="utf-8") as f:
+    src = f.read()
+ast.parse(src, path)
+compile(src, path, "exec")
+PY
+then ok "1. AST + compile proxy.py"; else fail "1. AST/compile proxy.py"; fi
 
-# 2. Версия: config.yaml == VERSION в proxy.py == верхний пункт CHANGELOG
+# 2. Версия: config.yaml == VERSION в proxy.py == верхний пункт CHANGELOG == документация
 CFG_V=$(grep -m1 '^version:' "$SRC/config.yaml" | tr -dc '0-9.')
 PY_V=$(grep -m1 '^VERSION = ' "$SRC/proxy.py" | tr -dc '0-9.')
 CL_V=$(grep -m1 -oE '^## \[[0-9.]+' "$SRC/CHANGELOG.md" | tr -dc '0-9.')
@@ -27,6 +47,35 @@ if [ -n "$CFG_V" ] && [ "$CFG_V" = "$PY_V" ] && [ "$CFG_V" = "$CL_V" ]; then
   ok "2. версия согласована ($CFG_V)"
 else
   fail "2. версии расходятся: config.yaml=$CFG_V proxy.py=$PY_V CHANGELOG=$CL_V"
+fi
+
+check_doc_version() {
+  local file=$1 kind=$2 v=""
+  [ -f "$file" ] || return 0
+  case "$kind" in
+    readme) v=$(grep -m1 -oE 'Версия \*\*[0-9.]+\*\*' "$file" | tr -dc '0-9.') ;;
+    docs)   v=$(grep -m1 -oE '\(v[0-9.]+\)' "$file" | tr -dc '0-9.') ;;
+    install) v=$(grep -m1 -oE '^# .*v[0-9.]+' "$file" | grep -oE 'v[0-9.]+' | head -1 | tr -dc '0-9.') ;;
+  esac
+  if [ -n "$v" ] && [ "$v" = "$CFG_V" ]; then
+    ok "2. версия в $file ($v)"
+  else
+    fail "2. версия в $file: '$v' (ожидается $CFG_V)"
+  fi
+}
+
+check_doc_version "$ROOT/README.md" readme
+check_doc_version "$ROOT/DOCS.md" docs
+check_doc_version "$ROOT/INSTALL.md" install
+if [ "$SRC" != "$ROOT" ]; then
+  check_doc_version "$SRC/DOCS.md" docs
+  check_doc_version "$SRC/INSTALL.md" install
+fi
+
+if [ "$STATIC_ONLY" = 1 ]; then
+  echo
+  if [ "$FAILED" = 0 ]; then echo "ИТОГ: локальные проверки пройдены"; else echo "ИТОГ: есть FAIL — правка не готова"; fi
+  exit "$FAILED"
 fi
 
 # 3. Запуск с пустыми опциями + HTTP-эндпоинты
@@ -37,7 +86,7 @@ cp "$SRC/proxy.py" /tmp/opencode/lanta-smoke.py
 
 ( cd /tmp/opencode && PORT=$PORT "$VENV/bin/python" lanta-smoke.py >"$LOG" 2>&1 & echo $! >/tmp/opencode/lanta-smoke.pid )
 sleep 6
-for u in / /go2rtc.yaml /people /archive /auth; do
+for u in / /health /go2rtc.yaml /people /archive /auth; do
   code=$(curl -s -m4 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT$u")
   case "$code" in
     200) ok "3. GET $u → 200" ;;

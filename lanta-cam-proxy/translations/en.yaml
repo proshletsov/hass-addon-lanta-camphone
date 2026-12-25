@@ -1,4 +1,7 @@
 configuration:
+  api_token:
+    name: API token (web endpoint protection)
+    description: "If set, privileged HTTP endpoints require Authorization: Bearer <token> or X-API-Key: <token>. Empty — disabled."
   archive_enabled:
     name: Save event photos and logs
     description: Enable archiving of intercom event photos and logs.

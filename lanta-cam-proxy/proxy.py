@@ -1,4 +1,5 @@
-import asyncio, html, json, logging, os, re, shutil, socket, ssl, time, uuid
+import asyncio, glob, hmac, html, json, logging, os, re, shutil, socket, ssl, tempfile, time, uuid
+import urllib.parse
 from bisect import bisect_left, bisect_right
 from collections import deque
 import aiohttp
@@ -11,7 +12,7 @@ FFMPEG = os.environ.get("FFMPEG_PATH", "ffmpeg")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("lanta-proxy")
 
-VERSION = "2.7.5"
+VERSION = "2.7.6"
 
 api_ssl = ssl.create_default_context()
 
@@ -27,6 +28,8 @@ PHONE_CFG = os.environ.get("LANTA_PHONE", "").strip()
 TOKEN_CFG = os.environ.get("LANTA_TOKEN", "").strip()
 HOUSE_CFG = os.environ.get("LANTA_HOUSE_ID", "").strip()
 FLAT_CFG = os.environ.get("LANTA_FLAT_ID", "").strip()
+API_TOKEN = os.environ.get("API_TOKEN", "").strip()
+API_COOKIE_NAME = "lanta_api_session"
 REFRESH_INT = int(os.environ.get("TOKEN_REFRESH_INTERVAL", "5400"))
 PORT = int(os.environ.get("PORT", "8199"))
 STATE_FILE = "/data/lanta_auth.json"
@@ -37,7 +40,7 @@ MQTT_HOST = os.environ.get("MQTT_HOST", "").strip()
 MQTT_PORT = int(os.environ.get("MQTT_PORT", "1883") or 1883)
 MQTT_USER = os.environ.get("MQTT_USER", "")
 MQTT_PASS = os.environ.get("MQTT_PASS", "")
-PLOG_POLL_INTERVAL = int(os.environ.get("PLOG_POLL_INTERVAL", "7"))
+PLOG_POLL_INTERVAL = int(os.environ.get("PLOG_POLL_INTERVAL", "5"))
 DEDUP_WINDOW = int(os.environ.get("DEDUP_WINDOW", "180"))
 INTERCOM_POLL_INTERVAL = int(os.environ.get("INTERCOM_POLL_INTERVAL", "30"))
 
@@ -62,11 +65,23 @@ cameras = {}
 last_refresh = 0
 _api_session = None
 _stream_session = None
+_api_resolver = None
 
 
 class LantaResolver(AbstractResolver):
+    def __init__(self):
+        self._fallback_until = 0.0
+
+    def mark_failure(self):
+        if time.monotonic() >= self._fallback_until:
+            log.warning(
+                "LantaResolver: pin %s failed, fallback to system DNS for 300s",
+                API_IP,
+            )
+        self._fallback_until = time.monotonic() + 300.0
+
     async def resolve(self, host, port=0, family=socket.AF_INET):
-        if host == API_HOST:
+        if host == API_HOST and time.monotonic() >= self._fallback_until:
             return [{
                 "hostname": host,
                 "host": API_IP,
@@ -91,6 +106,49 @@ class LantaResolver(AbstractResolver):
 
 
 MSK = timezone(timedelta(hours=3))
+
+
+def _atomic_write_json(path: str, data, indent: int | None = 2):
+    directory = os.path.dirname(path) or "."
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(
+        prefix=f".{os.path.basename(path)}.", suffix=".tmp", dir=directory
+    )
+    try:
+        os.chmod(tmp_path, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=indent, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+FACE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def _valid_face_id(fid) -> bool:
+    return isinstance(fid, str) and bool(FACE_ID_RE.fullmatch(fid))
+
+
+def _safe_face_path(base_dir: str, fid: str) -> str:
+    if not _valid_face_id(fid):
+        return ""
+    base = os.path.realpath(base_dir)
+    path = os.path.realpath(os.path.join(base, f"{fid}.jpg"))
+    if not path.startswith(base + os.sep):
+        return ""
+    return path
+
 
 # ---------------------------------------------------------------------------
 # База имён людей (faces / keys / phones)
@@ -119,10 +177,8 @@ def load_people() -> dict:
 
 
 def save_people():
-    os.makedirs("/data", exist_ok=True)
     try:
-        with open(PEOPLE_FILE, "w", encoding="utf-8") as f:
-            json.dump(people, f, indent=2, ensure_ascii=False)
+        _atomic_write_json(PEOPLE_FILE, people)
     except Exception as e:
         log.warning("people write error: %s", e)
 
@@ -142,10 +198,8 @@ def load_unknown_faces() -> dict:
 
 
 def save_unknown_faces():
-    os.makedirs("/data", exist_ok=True)
     try:
-        with open(UNKNOWN_FACES_FILE, "w", encoding="utf-8") as f:
-            json.dump(unknown_faces, f, indent=2, ensure_ascii=False)
+        _atomic_write_json(UNKNOWN_FACES_FILE, unknown_faces)
     except Exception as e:
         log.warning("unknown faces write error: %s", e)
 
@@ -167,16 +221,18 @@ door_state = {
 faces_cache = {}          # faceId -> image url
 flat_id_cache = ""
 mqtt_client = None
-mqtt_out = asyncio.Queue()
+mqtt_out = asyncio.Queue(maxsize=200)
 last_seen = {}            # person -> {"ts": epoch, "objectId": str}
 last_known_door = {}      # objectId -> timestamp последнего прохода СВОЕГО (is_known=True)
 last_unknown_door = {}    # objectId -> timestamp последнего НЕИЗВЕСТНОГО лица на этой двери
 token_status = {"valid": None, "reason": ""}
 _plog_initialized = False
-_mqtt_states_inited = False
+_mqtt_subscribed_flat = ""
+_mqtt_switch_cache = {}
 _fast_poll_until = 0.0          # до этого момента plog опрашивается в быстром режиме (звонок)
 recent_events = deque(maxlen=20)   # компактная история: [{dt, ev, code, who, door}]
 _seen_uuids = deque(maxlen=100)    # защита от повторного добавления одного uuid
+_last_seen_cleanup_at = 0.0
 
 EVENT_TYPES = {
     "1": "Звонок в домофон",
@@ -207,8 +263,13 @@ def parse_dt(s) -> "datetime | None":
         return None
 
 
+def _event_sort_key(ev: dict):
+    return (str(ev.get("date") or ""), str(ev.get("uuid") or ""))
+
+
 guest_mode = {"mode": None, "until": ""}
 guest_req_seq = 0
+_guest_lock = asyncio.Lock()
 
 
 def load_guest_mode():
@@ -228,9 +289,7 @@ def save_guest_mode(mode, until=""):
     global guest_mode
     guest_mode = {"mode": mode, "until": until if mode else ""}
     try:
-        os.makedirs("/data", exist_ok=True)
-        with open(GUEST_MODE_FILE, "w", encoding="utf-8") as f:
-            json.dump(guest_mode, f, ensure_ascii=False)
+        _atomic_write_json(GUEST_MODE_FILE, guest_mode, indent=None)
     except Exception as e:
         log.warning("guest_mode write error: %s", e)
 
@@ -245,6 +304,34 @@ def _detailx(ev: dict) -> dict:
 
 def esc(s) -> str:
     return html.escape(str(s), quote=True)
+
+
+_URL_REDACT_RE = re.compile(r"(?i)([?&](?:token|access_token|key)=)[^&#\s\"']+")
+
+
+def redact_url(url) -> str:
+    if not url:
+        return ""
+    try:
+        return _URL_REDACT_RE.sub(r"\1[REDACTED]", str(url))
+    except Exception:
+        return "[REDACTED_URL]"
+
+
+def _parse_int(value, name: str = "value", default=None, min_value=None, max_value=None):
+    if value is None or (isinstance(value, str) and value.strip() == ""):
+        if default is not None:
+            return default
+        raise web.HTTPBadRequest(text=f"invalid {name}")
+    try:
+        num = int(str(value).strip())
+    except (TypeError, ValueError):
+        raise web.HTTPBadRequest(text=f"invalid {name}")
+    if min_value is not None and num < min_value:
+        raise web.HTTPBadRequest(text=f"invalid {name}")
+    if max_value is not None and num > max_value:
+        raise web.HTTPBadRequest(text=f"invalid {name}")
+    return num
 
 
 PHONE_KEYS = {"phone", "userphone", "phonenumber", "mobilephone", "mobile", "phonestr"}
@@ -268,9 +355,10 @@ def find_phones(node, out=None):
 
 
 def save_state(st: dict):
-    os.makedirs("/data", exist_ok=True)
-    with open(STATE_FILE, "w", encoding="utf-8") as f:
-        json.dump(st, f, indent=2, ensure_ascii=False)
+    try:
+        _atomic_write_json(STATE_FILE, st)
+    except Exception as e:
+        log.warning("state write error: %s", e)
 
 
 def load_state() -> dict:
@@ -304,9 +392,11 @@ def set_token_status(valid: bool, reason: str = ""):
 # HTTP-сессии и API
 # ---------------------------------------------------------------------------
 async def api_sess() -> aiohttp.ClientSession:
-    global _api_session
+    global _api_session, _api_resolver
     if _api_session is None or _api_session.closed:
-        conn = aiohttp.TCPConnector(ssl=api_ssl, resolver=LantaResolver())
+        if _api_resolver is None:
+            _api_resolver = LantaResolver()
+        conn = aiohttp.TCPConnector(ssl=api_ssl, resolver=_api_resolver)
         _api_session = aiohttp.ClientSession(
             connector=conn,
             headers={
@@ -354,6 +444,8 @@ async def api_post(path: str, payload=None):
             except Exception:
                 return r.status, {"raw": txt[:300]}
     except Exception as e:
+        if _api_resolver is not None:
+            _api_resolver.mark_failure()
         log.error("api_post %s error: %s", path, e)
         return -1, {}
 
@@ -397,10 +489,7 @@ async def guest_access(request):
         if isinstance(enable, str):
             enable = enable.lower() not in ("false", "0", "off", "no")
         hours_raw = body.get("hours", request.query.get("hours", 1))
-        try:
-            hours = int(hours_raw)
-        except Exception:
-            hours = 1
+        hours = _parse_int(hours_raw, "hours", default=1)
         if hours not in (1, 3):
             return web.json_response(
                 {"is_active": False, "error": "hours must be 1 or 3"},
@@ -538,8 +627,8 @@ async def bg_loop():
 # ---------------------------------------------------------------------------
 async def auth_ui(request):
     tok_ok = "ДА" if state.get("token") else "НЕТ"
-    ph = state.get("phone", "")
-    msg = request.query.get("msg", "")
+    ph = esc(state.get("phone", ""))
+    msg = esc(request.query.get("msg", ""))
     lines = [
         '<!doctype html><meta charset="utf-8"><title>LanTa Auth</title>',
         '<body style="font-family:sans-serif;max-width:520px;margin:30px auto">',
@@ -563,9 +652,18 @@ async def auth_ui(request):
 
 
 async def _read_input(request):
-    if "json" in request.content_type:
-        return await request.json()
-    return dict(await request.post())
+    if "json" in (request.content_type or ""):
+        try:
+            data = await request.json()
+        except Exception:
+            raise web.HTTPBadRequest(text="invalid json")
+        if not isinstance(data, dict):
+            raise web.HTTPBadRequest(text="json object expected")
+        return data
+    try:
+        return dict(await request.post())
+    except Exception:
+        raise web.HTTPBadRequest(text="invalid form data")
 
 
 async def auth_req(request):
@@ -643,40 +741,74 @@ async def go2rtc_cfg(request):
     for k, v in cameras.items():
         # MPEG-TS с выровненными таймстампами: стабильная запись роликов уведомлений
         # и плавный WebRTC/MSE в Home Assistant.
-        lines.append(f"  cam_{k}: http://{h}/ts/{k} # {v['title']}")
+        title = re.sub(r"[\r\n]+", " ", str(v.get("title") or ""))
+        lines.append(f"  cam_{k}: http://{h}/ts/{k} # {title}")
     return web.Response(text="\n".join(lines) + "\n", content_type="text/yaml")
 
 
+def _valid_stream_path(path: str) -> bool:
+    if not path or len(path) > 512:
+        return False
+    low = path.lower()
+    if ".." in path or "?" in path or "#" in path or "\\" in path:
+        return False
+    if path.startswith("/") or "%2e" in low or "%2f" in low or "%5c" in low:
+        return False
+    if any(ord(ch) < 32 for ch in path):
+        return False
+    return True
+
+
 async def proxy_stream(request):
-    cid = int(request.match_info["cam_id"])
+    try:
+        cid = int(request.match_info["cam_id"])
+    except (TypeError, ValueError):
+        return web.Response(status=400, text="bad cam id")
     path = request.match_info.get("path", "index.m3u8")
+    if not _valid_stream_path(path):
+        return web.Response(status=400, text="bad path")
     if cid not in cameras:
         return web.Response(status=404, text="Not found")
-    u_path, _, qs = cameras[cid]["link_video"].partition("?")
-    base = os.path.dirname(u_path)
-    url = f"{base}/{path}?{qs}" if qs else f"{base}/{path}"
+
+    def _build_url():
+        u_path, _, qs = cameras[cid]["link_video"].partition("?")
+        base = os.path.dirname(u_path)
+        return (f"{base}/{path}?{qs}" if qs else f"{base}/{path}"), base
+
     s = await http_sess()
+    url, base = _build_url()
+    status = 200
+    ct = "application/vnd.apple.mpegurl"
+    body = b""
     async with s.get(url) as r:
-        if r.status == 403:
-            await refresh_cameras()
-            if cid not in cameras:
-                return web.Response(status=404, text="Lost after refresh")
-            u_path, _, qs = cameras[cid]["link_video"].partition("?")
-            base = os.path.dirname(u_path)
-            url = f"{base}/{path}?{qs}" if qs else f"{base}/{path}"
-            r = await s.get(url)
-        body = await r.read()
+        status = r.status
         ct = r.headers.get("Content-Type", "application/vnd.apple.mpegurl")
-        if "mpegurl" in ct or path.endswith(".m3u8"):
-            decoded = body.decode("utf-8", "replace").replace(base, f"/stream/{cid}")
-            txt = re.sub(r'\?token=[^\s"]+', "", decoded)
-            body = txt.encode("utf-8")
-        hdrs = {"Content-Type": ct, "Access-Control-Allow-Origin": "*", "Cache-Control": "no-cache"}
-        return web.Response(body=body, status=r.status, headers=hdrs)
+        if status == 403:
+            pass
+        else:
+            body = await r.read()
+    if status == 403:
+        await refresh_cameras()
+        if cid not in cameras:
+            return web.Response(status=404, text="Lost after refresh")
+        url, base = _build_url()
+        async with s.get(url) as r:
+            status = r.status
+            ct = r.headers.get("Content-Type", "application/vnd.apple.mpegurl")
+            body = await r.read()
+    if "mpegurl" in ct or path.endswith(".m3u8"):
+        decoded = body.decode("utf-8", "replace").replace(base, f"/stream/{cid}")
+        txt = re.sub(r'\?token=[^\s"]+', "", decoded)
+        body = txt.encode("utf-8")
+    hdrs = {"Content-Type": ct, "Access-Control-Allow-Origin": "*", "Cache-Control": "no-cache"}
+    return web.Response(body=body, status=status, headers=hdrs)
 
 
 async def proxy_preview(request):
-    cid = int(request.match_info["cam_id"])
+    try:
+        cid = int(request.match_info["cam_id"])
+    except (TypeError, ValueError):
+        return web.Response(status=400, text="bad cam id")
     cam = cameras.get(cid)
     if not cam:
         return web.Response(status=404)
@@ -687,7 +819,10 @@ async def proxy_preview(request):
 
 
 async def proxy_ts(request):
-    cid = int(request.match_info["cam_id"])
+    try:
+        cid = int(request.match_info["cam_id"])
+    except (TypeError, ValueError):
+        return web.Response(status=400, text="bad cam id")
     if cid not in cameras:
         return web.Response(status=404)
     hdrs = {
@@ -762,7 +897,7 @@ async def download_dvr_clip(cam_id, start_ts: int, duration_sec: int, out_path: 
             *cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
         await asyncio.wait_for(proc.communicate(), timeout=40)
     except asyncio.TimeoutError:
-        log.warning("dvr clip ffmpeg timeout: %s", m3u8_url)
+        log.warning("dvr clip ffmpeg timeout: %s", redact_url(m3u8_url))
         if proc is not None and proc.returncode is None:
             try:
                 proc.kill()
@@ -774,7 +909,7 @@ async def download_dvr_clip(cam_id, start_ts: int, duration_sec: int, out_path: 
         log.warning("dvr clip ffmpeg error: %s", e)
         return False
     if proc is not None and proc.returncode != 0:
-        log.warning("dvr clip ffmpeg exit code %s: %s", proc.returncode, m3u8_url)
+        log.warning("dvr clip ffmpeg exit code %s: %s", proc.returncode, redact_url(m3u8_url))
         return False
     return os.path.exists(out_path) and os.path.getsize(out_path) > 0
 
@@ -827,9 +962,11 @@ async def archive_photo(request):
     p = request.query.get("path", "")
     if not p:
         return web.Response(status=404)
-    base = os.path.realpath(_archive_base())
+    photos = os.path.realpath(os.path.join(_archive_base(), "photos"))
     rp = os.path.realpath(p)
-    if not (rp == base or rp.startswith(base + os.sep)):
+    if not rp.startswith(photos + os.sep):
+        return web.Response(status=403, text="forbidden")
+    if not rp.lower().endswith((".jpg", ".jpeg")):
         return web.Response(status=403, text="forbidden")
     if not os.path.isfile(rp):
         return web.Response(status=404)
@@ -899,7 +1036,10 @@ async def archive_page(request):
 
 
 async def _archive_form_params(request):
-    data = await request.post()
+    try:
+        data = await request.post()
+    except Exception:
+        raise web.HTTPBadRequest(text="invalid form data")
 
     def _v(k):
         v = data.get(k)
@@ -907,41 +1047,79 @@ async def _archive_form_params(request):
             v = v[0] if v else ""
         return str(v).strip()
 
-    cam_id = int(_v("cam") or 0)
-    duration = int(_v("duration") or 30)
+    cam_id = _parse_int(_v("cam") or 0, "cam", default=0)
+    duration = _parse_int(_v("duration") or 30, "duration", default=30)
     duration = max(5, min(300, duration))
     start_ts = _parse_local_start(_v("start"))
     return cam_id, start_ts, duration
+
+
+def _remove_temp_file(path: str):
+    if not path:
+        return
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def _cleanup_stale_dvr_temps():
+    removed = 0
+    for path in glob.glob("/tmp/lanta_dvr_*.mp4"):
+        try:
+            os.remove(path)
+            removed += 1
+        except OSError:
+            pass
+    if removed:
+        log.info("removed %d stale DVR temp file(s) from /tmp", removed)
+
+
+class _TempFileResponse(web.FileResponse):
+    def __init__(self, path, *args, **kwargs):
+        super().__init__(path, *args, **kwargs)
+        self._cleanup_path = path
+
+    def _cleanup_temp(self):
+        path = getattr(self, "_cleanup_path", "")
+        if path:
+            self._cleanup_path = ""
+            _remove_temp_file(path)
+
+    async def prepare(self, request):
+        try:
+            await super().prepare(request)
+        except BaseException:
+            self._cleanup_temp()
+            raise
+
+    async def write_eof(self, data=b""):
+        try:
+            return await super().write_eof(data)
+        finally:
+            self._cleanup_temp()
 
 
 async def archive_download(request):
     cam_id, start_ts, duration = await _archive_form_params(request)
     if cam_id <= 0 or start_ts is None:
         raise web.HTTPFound("/archive?msg=Ошибка_параметров")
-    out_path = f"/tmp/lanta_dvr_{cam_id}_{int(time.time())}.mp4"
-    ok = await download_dvr_clip(cam_id, start_ts, duration, out_path)
-    if not ok:
+    out_path = f"/tmp/lanta_dvr_{cam_id}_{int(time.time())}_{uuid.uuid4().hex}.mp4"
+    try:
+        ok = await download_dvr_clip(cam_id, start_ts, duration, out_path)
+        if not ok:
+            raise web.HTTPFound("/archive?msg=Не_удалось_собрать_клип")
+        filename = f"lanta_cam{cam_id}_{datetime.fromtimestamp(start_ts, MSK).strftime('%Y-%m-%d_%H-%M-%S')}.mp4"
+        return _TempFileResponse(
+            out_path,
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+    except BaseException:
         try:
             os.remove(out_path)
-        except Exception:
+        except OSError:
             pass
-        raise web.HTTPFound("/archive?msg=Не_удалось_собрать_клип")
-    try:
-        with open(out_path, "rb") as f:
-            body = f.read()
-    except Exception as e:
-        log.warning("archive download read failed: %s", e)
-        body = b""
-    try:
-        os.remove(out_path)
-    except Exception:
-        pass
-    filename = f"lanta_cam{cam_id}_{datetime.fromtimestamp(start_ts, MSK).strftime('%Y-%m-%d_%H-%M-%S')}.mp4"
-    return web.Response(
-        body=body,
-        content_type="video/mp4",
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
-    )
+        raise
 
 
 async def archive_save(request):
@@ -964,50 +1142,49 @@ async def archive_save(request):
 
 
 async def dvr_clip(request):
-    cam_id = int(request.query.get("cam", "0") or 0)
-    start = int(request.query.get("start", "0") or 0)
-    duration = int(request.query.get("duration", "15") or 15)
+    cam_id = _parse_int(request.query.get("cam", "0") or 0, "cam", default=0)
+    start = _parse_int(request.query.get("start", "0") or 0, "start", default=0)
+    duration = _parse_int(request.query.get("duration", "15") or 15, "duration", default=15)
     save_archive = request.query.get("save_archive", "0") == "1"
     duration = max(1, min(600, duration))
     if cam_id <= 0 or start <= 0:
         return web.Response(status=400, text="bad params")
-    out_path = f"/tmp/lanta_dvr_{cam_id}_{int(time.time())}.mp4"
-    ok = await download_dvr_clip(cam_id, start, duration, out_path)
-    if not ok:
-        try:
-            os.remove(out_path)
-        except Exception:
-            pass
-        return web.Response(status=404, text="clip failed")
+    out_path = f"/tmp/lanta_dvr_{cam_id}_{int(time.time())}_{uuid.uuid4().hex}.mp4"
     try:
-        with open(out_path, "rb") as f:
-            body = f.read()
-    except Exception as e:
-        log.warning("dvr_clip read failed: %s", e)
-        body = b""
-    finally:
+        ok = await download_dvr_clip(cam_id, start, duration, out_path)
+        if not ok:
+            try:
+                os.remove(out_path)
+            except OSError:
+                pass
+            return web.Response(status=404, text="clip failed")
+        if save_archive:
+            try:
+                base = _archive_base()
+                dt = datetime.fromtimestamp(start, MSK)
+                dirpath = os.path.join(base, "videos", f"{dt.year:04d}", f"{dt.month:02d}", f"{dt.day:02d}")
+                os.makedirs(dirpath, exist_ok=True)
+                ap = os.path.join(dirpath, f"{dt.strftime('%H-%M-%S')}_cam_{cam_id}_dvr.mp4")
+                await asyncio.to_thread(shutil.copyfile, out_path, ap)
+            except Exception as e:
+                log.warning("dvr clip archive save failed: %s", e)
+        return _TempFileResponse(out_path)
+    except BaseException:
         try:
             os.remove(out_path)
-        except Exception:
+        except OSError:
             pass
-    if save_archive:
-        try:
-            base = _archive_base()
-            dt = datetime.fromtimestamp(start, MSK)
-            dirpath = os.path.join(base, "videos", f"{dt.year:04d}", f"{dt.month:02d}", f"{dt.day:02d}")
-            os.makedirs(dirpath, exist_ok=True)
-            ap = os.path.join(dirpath, f"{dt.strftime('%H-%M-%S')}_cam_{cam_id}_dvr.mp4")
-            await asyncio.to_thread(_write_file, ap, body)
-        except Exception as e:
-            log.warning("dvr clip archive save failed: %s", e)
-    return web.Response(body=body, content_type="video/mp4")
+        raise
 
 
 async def open_door_http(request):
     """Открыть дверь: ?door=dvor|lestnica|lift или ?domophoneId=...&doorId=... (JSON); форма -> редирект."""
     is_form = request.method == "POST" and "application/x-www-form-urlencoded" in (request.headers.get("Content-Type") or "")
     if request.method == "POST":
-        data = await request.post()
+        try:
+            data = await request.post()
+        except Exception:
+            raise web.HTTPBadRequest(text="invalid form data")
     else:
         data = request.query
 
@@ -1019,7 +1196,7 @@ async def open_door_http(request):
 
     dom = _g("domophoneId")
     alias = _g("door").lower()
-    door_id = int(_g("doorId") or 0)
+    door_id = _parse_int(_g("doorId") or 0, "doorId", default=0)
     if not dom and alias in DOOR_ALIAS:
         dom = DOOR_ALIAS[alias]
     if not dom:
@@ -1036,11 +1213,13 @@ async def open_door_http(request):
 # /people — имена людей (лица / ключи / телефоны)
 # ---------------------------------------------------------------------------
 def local_face_path(fid: str) -> str:
-    return os.path.join(FACES_IMG_DIR, f"{fid}.jpg")
+    return _safe_face_path(FACES_IMG_DIR, fid)
 
 
 async def ensure_local_face(fid: str, url: str) -> str:
     path = local_face_path(fid)
+    if not path:
+        return ""
     if os.path.exists(path) and os.path.getsize(path) > 0:
         return path
     if not url:
@@ -1121,12 +1300,12 @@ async def load_faces() -> dict:
 
 
 def _unknown_img_path(fid: str) -> str:
-    return os.path.join(UNKNOWN_IMG_DIR, f"{fid}.jpg")
+    return _safe_face_path(UNKNOWN_IMG_DIR, fid)
 
 
 async def _save_unknown_face_bg(ev, face_id: str):
     """Фоновая загрузка превью неизвестного лица (событие 5) + сохранение в очередь/на диск."""
-    if not face_id:
+    if not _valid_face_id(face_id):
         return
     preview_url = ev.get("preview") or ""
     img_bytes = b""
@@ -1306,7 +1485,10 @@ async def people_page(request):
 
 
 async def people_save(request):
-    data = await request.post()
+    try:
+        data = await request.post()
+    except Exception:
+        raise web.HTTPBadRequest(text="invalid form data")
 
     def _val(k):
         v = data.get(k)
@@ -1352,7 +1534,11 @@ async def people_save(request):
 
 async def face_img(request):
     fid = request.match_info["face_id"]
+    if not _valid_face_id(fid):
+        return web.Response(status=400, text="bad face id")
     path = local_face_path(fid)
+    if not path:
+        return web.Response(status=400, text="bad face id")
     if os.path.exists(path) and os.path.getsize(path) > 0:
         try:
             data = await asyncio.to_thread(_read_file, path)
@@ -1384,7 +1570,11 @@ async def face_img(request):
 
 async def unknown_img(request):
     fid = request.match_info["face_id"]
+    if not _valid_face_id(fid):
+        return web.Response(status=400, text="bad face id")
     path = _unknown_img_path(fid)
+    if not path:
+        return web.Response(status=400, text="bad face id")
     if os.path.exists(path) and os.path.getsize(path) > 0:
         try:
             data = await asyncio.to_thread(_read_file, path)
@@ -1395,7 +1585,10 @@ async def unknown_img(request):
 
 
 async def people_add_face(request):
-    data = await request.post()
+    try:
+        data = await request.post()
+    except Exception:
+        raise web.HTTPBadRequest(text="invalid form data")
 
     def _val(k):
         v = data.get(k)
@@ -1410,6 +1603,8 @@ async def people_add_face(request):
         raise web.HTTPFound("/people?msg=Укажите_имя")
     if not face_id:
         raise web.HTTPFound("/people?msg=Нет_faceId")
+    if not _valid_face_id(face_id):
+        return web.Response(status=400, text="bad face id")
 
     # 1) привязка события в облачном FRS — забираем присвоенный сервером faceId
     new_face_id = face_id
@@ -1421,9 +1616,11 @@ async def people_add_face(request):
             )
             if st == 200 and isinstance(d, dict) and isinstance(d.get("data"), dict):
                 fid = d["data"].get("faceId")
-                if fid:
+                if fid is not None and _valid_face_id(str(fid)):
                     new_face_id = str(fid)
                     log.info("frs/like: %s -> faceId=%s (uuid=%s)", name, new_face_id, uuid_val)
+                elif fid is not None:
+                    log.warning("frs/like returned invalid faceId: %r", fid)
             else:
                 log.warning("frs/like вернул статус %s для uuid=%s", st, uuid_val)
         except Exception as e:
@@ -1449,7 +1646,7 @@ async def people_add_face(request):
     # 3) переносим кадр из unknown_img в faces_img
     src = _unknown_img_path(face_id)
     dst = local_face_path(new_face_id)
-    if os.path.exists(src) and os.path.getsize(src) > 0:
+    if src and dst and os.path.exists(src) and os.path.getsize(src) > 0:
         try:
             await asyncio.to_thread(shutil.copyfile, src, dst)
         except Exception as e:
@@ -1459,10 +1656,11 @@ async def people_add_face(request):
     unknown_faces.pop(face_id, None)
     if face_id != new_face_id:
         unknown_faces.pop(new_face_id, None)
-    try:
-        os.remove(src)
-    except Exception:
-        pass
+    if src:
+        try:
+            os.remove(src)
+        except Exception:
+            pass
     await asyncio.to_thread(save_unknown_faces)
 
     raise web.HTTPFound(f"/people?msg=Добавлен_{name}_faceId_{new_face_id}")
@@ -1470,12 +1668,16 @@ async def people_add_face(request):
 
 async def people_hide_face(request):
     fid = request.query.get("face_id", "")
+    if fid and not _valid_face_id(fid):
+        return web.Response(status=400, text="bad face id")
     if fid:
         unknown_faces.pop(fid, None)
-        try:
-            os.remove(_unknown_img_path(fid))
-        except Exception:
-            pass
+        path = _unknown_img_path(fid)
+        if path:
+            try:
+                os.remove(path)
+            except Exception:
+                pass
         await asyncio.to_thread(save_unknown_faces)
     raise web.HTTPFound("/people?msg=Скрыто")
 
@@ -1483,12 +1685,16 @@ async def people_hide_face(request):
 async def people_remove_face(request):
     """Удаляет ошибочно привязанное имя лица из people['faces'] и локальный файл."""
     fid = request.query.get("face_id", "")
+    if fid and not _valid_face_id(fid):
+        return web.Response(status=400, text="bad face id")
     if fid:
         people.get("faces", {}).pop(fid, None)
-        try:
-            os.remove(local_face_path(fid))
-        except Exception:
-            pass
+        path = local_face_path(fid)
+        if path:
+            try:
+                os.remove(path)
+            except Exception:
+                pass
         await asyncio.to_thread(save_people)
     raise web.HTTPFound("/people?msg=Лицо_удалено")
 
@@ -1529,32 +1735,6 @@ def _face_tier(f: dict) -> int:
     if "liked" in flags:
         return 2
     return 1
-
-
-def _best_face_event(ev: dict, all_events):
-    cands = _find_face_candidates(ev, all_events)
-    if not cands:
-        return None
-    best = None
-    best_tier = -1
-    best_delta = None
-    for delta, f in cands:
-        tier = _face_tier(f)
-        if tier > best_tier or (tier == best_tier and (best_delta is None or delta < best_delta)):
-            best = f
-            best_tier = tier
-            best_delta = delta
-    return best
-
-
-def stitch_preview(ev: dict, all_events) -> str:
-    best = _best_face_event(ev, all_events)
-    return (best.get("preview") or "") if best else ""
-
-
-def _best_face_id(ev: dict, all_events) -> str:
-    best = _best_face_event(ev, all_events)
-    return str(_detailx(best).get("faceId") or "") if best else ""
 
 
 def match_known_face(ev: dict, all_events) -> str:
@@ -1673,7 +1853,12 @@ async def flash_binary(topic: str, seconds=15):
     await mqtt_publish(topic, "ON", retain=True)
     t = asyncio.create_task(_flash_off(topic, seconds))
     _flash_tasks[topic] = t
-    t.add_done_callback(lambda _t, top=topic: _flash_tasks.pop(top, None))
+
+    def _cleanup_flash(done_task, top=topic):
+        if _flash_tasks.get(top) is done_task:
+            _flash_tasks.pop(top, None)
+
+    t.add_done_callback(_cleanup_flash)
 
 
 async def _flash_off(topic: str, seconds: int):
@@ -1685,10 +1870,27 @@ async def _flash_off(topic: str, seconds: int):
 _bg_tasks: set = set()
 
 
+def _on_bg_task_done(task):
+    _bg_tasks.discard(task)
+    if task.cancelled():
+        return
+    try:
+        exc = task.exception()
+    except asyncio.CancelledError:
+        return
+    if exc is not None:
+        log.error(
+            "background task %s failed: %s",
+            task.get_name(),
+            exc,
+            exc_info=(type(exc), exc, exc.__traceback__),
+        )
+
+
 def _spawn_bg_task(coro) -> asyncio.Task:
     t = asyncio.create_task(coro)
     _bg_tasks.add(t)
-    t.add_done_callback(_bg_tasks.discard)
+    t.add_done_callback(_on_bg_task_done)
     return t
 
 
@@ -1741,7 +1943,7 @@ async def grab_cam_jpeg(cam: dict) -> bytes:
                         if len(data) > 1000:
                             return data
         except Exception as e:
-            log.warning("grab_cam_jpeg preview failed (%s): %s", prev, e)
+            log.warning("grab_cam_jpeg preview failed (%s): %s", redact_url(prev), e)
 
     link = cam.get("link_video") or ""
     if not link:
@@ -1756,7 +1958,7 @@ async def grab_cam_jpeg(cam: dict) -> bytes:
             *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
         out, _ = await asyncio.wait_for(proc.communicate(), timeout=8)
     except asyncio.TimeoutError:
-        log.warning("grab_cam_jpeg ffmpeg timeout: %s", link)
+        log.warning("grab_cam_jpeg ffmpeg timeout: %s", redact_url(link))
         if proc is not None and proc.returncode is None:
             try:
                 proc.kill()
@@ -1806,7 +2008,7 @@ async def grab_dvr_jpeg(cam_id, cam: dict, event_ts: int) -> bytes:
             *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
         out, _ = await asyncio.wait_for(proc.communicate(), timeout=8)
     except asyncio.TimeoutError:
-        log.warning("grab_dvr_jpeg ffmpeg timeout: %s", m3u8_url)
+        log.warning("grab_dvr_jpeg ffmpeg timeout: %s", redact_url(m3u8_url))
         if proc is not None and proc.returncode is None:
             try:
                 proc.kill()
@@ -2148,7 +2350,7 @@ def _collect_recent_from_events(events) -> list:
         if u and u in seen_uuid:
             continue
         dk = (obj, who_key)
-        if dk in last_door and (ts - last_door[dk]) < 35:
+        if dk in last_door and abs(ts - last_door[dk]) < 35:
             continue  # дубликат склейки на одной двери
         last_door[dk] = ts
         if u:
@@ -2301,7 +2503,7 @@ async def _load_event_media(ev_uuid, code, detail, door, obj_id, dt, matched_cam
                     if r.status == 200:
                         preview_bytes = await r.read()
             except Exception as e:
-                log.warning("preview download failed (%s): %s", preview_url, e)
+                log.warning("preview download failed (%s): %s", redact_url(preview_url), e)
 
         # не удалось скачать живой кадр — подставляем локальное эталонное фото лица
         if not preview_bytes and face_id:
@@ -2427,6 +2629,18 @@ async def _event_media_pipeline(ev_uuid, code, detail, door, obj_id, dt, cam_id,
             ev_uuid, code, detail, door, obj_id, dt, cam_id, person, is_known,
         ))
     await asyncio.gather(*tasks, return_exceptions=True)
+
+
+def _cleanup_last_seen() -> int:
+    cutoff = time.time() - max(1, DEDUP_WINDOW) * 2
+    stale = []
+    for key, val in list(last_seen.items()):
+        ts = val.get("ts", 0) if isinstance(val, dict) else 0
+        if ts < cutoff:
+            stale.append(key)
+    for key in stale:
+        last_seen.pop(key, None)
+    return len(stale)
 
 
 def _known_nearby(obj_id, ev_ts, batch, all_events, idx=None):
@@ -2592,7 +2806,13 @@ async def poll_plog():
             break
         new_events.append(ev)
 
-    door_state["events"] = (door_state["events"] + [dict(e) for e in new_events])[-300:]
+    if new_events:
+        merged = list(door_state.get("events", [])) + [dict(e) for e in new_events]
+    else:
+        merged = list(door_state.get("events", []))
+    if merged:
+        merged.sort(key=_event_sort_key, reverse=True)
+        door_state["events"] = merged[:300]
     if new_events:
         new_events.reverse()  # обрабатываем от старых к новым
         await process_events(events, new_events)
@@ -2600,6 +2820,7 @@ async def poll_plog():
 
 
 async def plog_loop():
+    global _last_seen_cleanup_at
     next_at = time.monotonic()
     while True:
         started = time.monotonic()
@@ -2607,6 +2828,11 @@ async def plog_loop():
             await poll_plog()
         except Exception:
             log.exception("plog loop error")
+        if time.time() - _last_seen_cleanup_at >= 60:
+            _last_seen_cleanup_at = time.time()
+            removed = _cleanup_last_seen()
+            if removed:
+                log.info("last_seen cleanup: удалено %d устаревших записей", removed)
         interval = 2.5 if (_fast_poll_until and time.time() < _fast_poll_until) else PLOG_POLL_INTERVAL
         # дедлайн от старта итерации, а не от её окончания: при таймауте
         # сетевого запроса интервал не удваивается
@@ -2678,18 +2904,19 @@ async def _verify_guest_access(seq: int, hours: int, enable: bool, target: datet
         last_auto = str(data.get("autoOpen") or "")
         if not _guest_target_matches(data, hours, enable, target):
             continue
-        if seq != guest_req_seq:
-            return
-        door_state["settings"] = data
-        if enable:
-            save_guest_mode("3h" if hours == 3 else "1h", last_auto)
-        else:
-            save_guest_mode(None)
-        log.info(
-            "set_guest_access verified: hours=%s enable=%s status=%s server_autoOpen=%s",
-            hours, enable, st, last_auto or "-",
-        )
-        await publish_switches()
+        async with _guest_lock:
+            if seq != guest_req_seq:
+                return
+            door_state["settings"] = data
+            if enable:
+                save_guest_mode("3h" if hours == 3 else "1h", last_auto)
+            else:
+                save_guest_mode(None)
+            log.info(
+                "set_guest_access verified: hours=%s enable=%s status=%s server_autoOpen=%s",
+                hours, enable, st, last_auto or "-",
+            )
+            await publish_switches()
         return
     if seq == guest_req_seq:
         log.warning(
@@ -2704,44 +2931,51 @@ async def set_guest_access(hours: int = 1, enable: bool = True):
     flat = await get_flat_id_cached()
     if not flat:
         return False, "", -1
-    guest_req_seq += 1
-    seq = guest_req_seq
-    now = datetime.now(MSK)
-    target = now + (timedelta(hours=hours) if enable else timedelta(seconds=-5))
-    dt_str = target.strftime("%Y-%m-%d %H:%M:%S")
-    st, _ = await api_post(
-        "/api/address/intercom",
-        {"flatId": flat, "settings": {"autoOpen": dt_str}},
-    )
-    if st != 200:
-        log.warning("set_guest_access hours=%s enable=%s -> status %s", hours, enable, st)
-        return False, dt_str, st
+    async with _guest_lock:
+        guest_req_seq += 1
+        seq = guest_req_seq
+        now = datetime.now(MSK)
+        target = now + (timedelta(hours=hours) if enable else timedelta(seconds=-5))
+        dt_str = target.strftime("%Y-%m-%d %H:%M:%S")
+        st, _ = await api_post(
+            "/api/address/intercom",
+            {"flatId": flat, "settings": {"autoOpen": dt_str}},
+        )
+        if seq != guest_req_seq:
+            log.warning("set_guest_access stale after POST: seq=%s current=%s", seq, guest_req_seq)
+            return False, "", st
+        if st != 200:
+            log.warning("set_guest_access hours=%s enable=%s -> status %s", hours, enable, st)
+            return False, dt_str, st
 
-    # первичная проверка: если сервер применил сразу — фиксируем; иначе ждём в фоне
-    vst, vd = await api_post("/api/address/intercom", {"flatId": flat})
-    data = vd.get("data") if isinstance(vd, dict) else None
-    if vst == 200 and isinstance(data, dict):
-        door_state["settings"] = data
-        auto = str(data.get("autoOpen") or "")
-        if _guest_target_matches(data, hours, enable, target):
-            if enable:
-                save_guest_mode("3h" if hours == 3 else "1h", auto)
-            else:
-                save_guest_mode(None)
-            log.info(
-                "set_guest_access verified: hours=%s enable=%s status=%s server_autoOpen=%s",
-                hours, enable, st, auto or "-",
-            )
-            await publish_switches()
-            return True, auto, st
-    else:
-        auto = ""
-    log.info(
-        "set_guest_access accepted: hours=%s enable=%s status=%s target=%s, waiting for server...",
-        hours, enable, st, dt_str,
-    )
-    asyncio.create_task(_verify_guest_access(seq, hours, enable, target, dt_str, st))
-    return False, auto, st
+        # первичная проверка: если сервер применил сразу — фиксируем; иначе ждём в фоне
+        vst, vd = await api_post("/api/address/intercom", {"flatId": flat})
+        if seq != guest_req_seq:
+            log.warning("set_guest_access stale after GET: seq=%s current=%s", seq, guest_req_seq)
+            return False, "", vst
+        data = vd.get("data") if isinstance(vd, dict) else None
+        if vst == 200 and isinstance(data, dict):
+            door_state["settings"] = data
+            auto = str(data.get("autoOpen") or "")
+            if _guest_target_matches(data, hours, enable, target):
+                if enable:
+                    save_guest_mode("3h" if hours == 3 else "1h", auto)
+                else:
+                    save_guest_mode(None)
+                log.info(
+                    "set_guest_access verified: hours=%s enable=%s status=%s server_autoOpen=%s",
+                    hours, enable, st, auto or "-",
+                )
+                await publish_switches()
+                return True, auto, st
+        else:
+            auto = ""
+        log.info(
+            "set_guest_access accepted: hours=%s enable=%s status=%s target=%s, waiting for server...",
+            hours, enable, st, dt_str,
+        )
+        _spawn_bg_task(_verify_guest_access(seq, hours, enable, target, dt_str, st))
+        return False, auto, st
 
 
 DOOR_ALIAS = {
@@ -2783,6 +3017,35 @@ async def poll_intercom():
     await publish_switches()
 
 
+def _mqtt_enqueue(item) -> bool:
+    if mqtt_out.full():
+        dropped = None
+        try:
+            dropped = mqtt_out.get_nowait()
+        except asyncio.QueueEmpty:
+            pass
+        if dropped is not None:
+            log.warning(
+                "mqtt_out queue full (maxsize=%s), dropping oldest message for %s",
+                mqtt_out.maxsize,
+                dropped[0],
+            )
+    try:
+        mqtt_out.put_nowait(item)
+        return True
+    except asyncio.QueueFull:
+        log.warning("mqtt_out queue full, dropping message for %s", item[0])
+        return False
+
+
+async def _publish_switch_topic(topic: str, payload: str):
+    if _mqtt_switch_cache.get(topic) == payload:
+        return
+    queued = await mqtt_publish(topic, payload, retain=True)
+    if queued:
+        _mqtt_switch_cache[topic] = payload
+
+
 async def publish_switches():
     if not MQTT_HOST:
         return
@@ -2795,16 +3058,20 @@ async def publish_switches():
     auto = str(s.get("autoOpen") or "")
     dt = parse_dt(auto)
     attrs = json.dumps({"auto_open": auto, "auto_open_until": dt.isoformat() if dt else ""}, ensure_ascii=False)
-    await mqtt_publish(f"{root}/switch/guest_access/state", "ON" if mode == "1h" else "OFF", retain=True)
-    await mqtt_publish(f"{root}/switch/guest_access/attributes", attrs, retain=True)
-    await mqtt_publish(f"{root}/switch/guest_access_3h/state", "ON" if mode == "3h" else "OFF", retain=True)
-    await mqtt_publish(f"{root}/switch/guest_access_3h/attributes", attrs, retain=True)
-    await mqtt_publish(f"{root}/switch/cms/state", "ON" if s.get("CMS") == "t" else "OFF", retain=True)
-    await mqtt_publish(f"{root}/switch/voip/state", "ON" if s.get("VoIP") == "t" else "OFF", retain=True)
-    await mqtt_publish(f"{root}/switch/allow_door_code/state", "ON" if s.get("allowDoorCode") == "t" else "OFF", retain=True)
-    await mqtt_publish(f"{root}/switch/white_rabbit/state", "OFF" if str(s.get("whiteRabbit") or "0") == "0" else "ON", retain=True)
     tok_ok = token_status.get("valid") is not False and bool(state.get("token"))
-    await mqtt_publish(f"{root}/binary_sensor/token/state", "OFF" if tok_ok else "ON", retain=True)
+    values = (
+        (f"{root}/switch/guest_access/state", "ON" if mode == "1h" else "OFF"),
+        (f"{root}/switch/guest_access/attributes", attrs),
+        (f"{root}/switch/guest_access_3h/state", "ON" if mode == "3h" else "OFF"),
+        (f"{root}/switch/guest_access_3h/attributes", attrs),
+        (f"{root}/switch/cms/state", "ON" if s.get("CMS") == "t" else "OFF"),
+        (f"{root}/switch/voip/state", "ON" if s.get("VoIP") == "t" else "OFF"),
+        (f"{root}/switch/allow_door_code/state", "ON" if s.get("allowDoorCode") == "t" else "OFF"),
+        (f"{root}/switch/white_rabbit/state", "OFF" if str(s.get("whiteRabbit") or "0") == "0" else "ON"),
+        (f"{root}/binary_sensor/token/state", "OFF" if tok_ok else "ON"),
+    )
+    for topic, payload in values:
+        await _publish_switch_topic(topic, payload)
 
 
 async def intercom_loop():
@@ -2819,10 +3086,10 @@ async def intercom_loop():
 # ---------------------------------------------------------------------------
 # MQTT Auto-Discovery
 # ---------------------------------------------------------------------------
-async def mqtt_publish(topic: str, payload, retain=False):
+async def mqtt_publish(topic: str, payload, retain=False) -> bool:
     if not MQTT_HOST:
-        return
-    await mqtt_out.put((topic, payload, retain))
+        return False
+    return _mqtt_enqueue((topic, payload, retain))
 
 
 async def publish_discovery(client, flat: str):
@@ -2914,6 +3181,10 @@ async def handle_command(topic: str, payload):
     flat = flat_id_cache or await get_flat_id_cached()
     if not flat:
         return
+    topic = str(topic)
+    if not topic.startswith(f"lanta/{flat}/"):
+        log.warning("MQTT command ignored for foreign topic: %s", topic)
+        return
     p = ""
     if isinstance(payload, (bytes, bytearray)):
         p = payload.decode("utf-8", "replace").strip().upper()
@@ -2955,7 +3226,7 @@ async def mqtt_publisher(client):
             await client.publish(topic, payload, qos=1, retain=retain)
         except aiomqtt.MqttError:
             # вернуть сообщение в очередь и переподключиться
-            await mqtt_out.put((topic, payload, retain))
+            _mqtt_enqueue((topic, payload, retain))
             raise
 
 
@@ -2968,19 +3239,53 @@ async def mqtt_receiver(client):
             log.warning("MQTT command error: %s", e)
 
 
+async def _mqtt_initial_setup(client) -> bool:
+    global _mqtt_subscribed_flat
+    flat = await get_flat_id_cached()
+    if not flat:
+        log.warning("flat_id unknown; MQTT discovery/subscription postponed")
+        return False
+    root = f"lanta/{flat}"
+    await publish_discovery(client, flat)
+    await client.publish(f"{root}/binary_sensor/door_code/state", "OFF", qos=1, retain=True)
+    await client.publish(f"{root}/binary_sensor/call/state", "OFF", qos=1, retain=True)
+    await client.subscribe(f"lanta/{flat}/+/+/set")
+    await poll_intercom()
+    await publish_switches()
+    await publish_sensor_state()
+    last_frame = door_state.get("last_preview_bytes")
+    if last_frame:
+        await mqtt_publish(f"{root}/camera/last_frame", last_frame, retain=True)
+    _mqtt_subscribed_flat = flat
+    log.info("MQTT subscribed to lanta/%s/+/+/set", flat)
+    return True
+
+
 async def discovery_repeater(client):
+    next_discovery = time.monotonic() + 600
     while True:
-        await asyncio.sleep(600)
-        flat = await get_flat_id_cached()
-        if flat:
+        if not _mqtt_subscribed_flat:
             try:
+                await _mqtt_initial_setup(client)
+            except Exception as e:
+                log.warning("MQTT late setup error: %s", e)
+            await asyncio.sleep(10)
+            continue
+        sleep_for = next_discovery - time.monotonic()
+        await asyncio.sleep(sleep_for if sleep_for > 0 else 600)
+        flat = await get_flat_id_cached()
+        if flat and _mqtt_subscribed_flat == flat:
+            try:
+                _mqtt_switch_cache.clear()
                 await publish_discovery(client, flat)
+                await publish_switches()
             except Exception as e:
                 log.warning("discovery republish error: %s", e)
+        next_discovery = time.monotonic() + 600
 
 
 async def mqtt_loop():
-    global mqtt_client, _mqtt_states_inited
+    global mqtt_client, _mqtt_subscribed_flat
     if not MQTT_HOST:
         log.info("MQTT not configured; Auto-Discovery disabled")
         return
@@ -2994,21 +3299,13 @@ async def mqtt_loop():
             )
             async with client:
                 mqtt_client = client
+                _mqtt_subscribed_flat = ""
+                _mqtt_switch_cache.clear()
                 log.info("MQTT connected to %s:%s", MQTT_HOST, MQTT_PORT)
-                flat = await get_flat_id_cached()
-                if flat:
-                    await publish_discovery(client, flat)
-                    if not _mqtt_states_inited:
-                        root = f"lanta/{flat}"
-                        await client.publish(f"{root}/binary_sensor/door_code/state", "OFF", qos=1, retain=True)
-                        await client.publish(f"{root}/binary_sensor/call/state", "OFF", qos=1, retain=True)
-                        await poll_intercom()
-                        await publish_sensor_state()
-                        _mqtt_states_inited = True
-                    await client.subscribe("lanta/+/switch/+/set")
-                    await client.subscribe("lanta/+/button/+/set")
-                else:
-                    log.warning("flat_id unknown; MQTT discovery postponed")
+                try:
+                    await _mqtt_initial_setup(client)
+                except Exception as e:
+                    log.error("MQTT initial setup error: %s", e)
                 pub = asyncio.create_task(mqtt_publisher(client))
                 recv = asyncio.create_task(mqtt_receiver(client))
                 rep = asyncio.create_task(discovery_repeater(client))
@@ -3018,17 +3315,23 @@ async def mqtt_loop():
                     for t in (pub, recv, rep):
                         if not t.done():
                             t.cancel()
+                    await asyncio.gather(pub, recv, rep, return_exceptions=True)
         except aiomqtt.MqttError as e:
             log.error("MQTT connection error: %s", e)
         except Exception as e:
             log.error("MQTT loop error: %s", e)
         mqtt_client = None
+        _mqtt_subscribed_flat = ""
         await asyncio.sleep(5)
 
 
 # ---------------------------------------------------------------------------
 # Отладочные HTTP-эндпоинты
 # ---------------------------------------------------------------------------
+async def health(request):
+    return web.json_response({"ok": True, "version": VERSION, "cameras": len(cameras)})
+
+
 async def door_events(request):
     return web.json_response({
         "flat_id": flat_id_cache,
@@ -3049,6 +3352,8 @@ async def event_preview(request):
         try:
             s = await http_sess()
             async with s.get(url, timeout=aiohttp.ClientTimeout(total=15)) as r:
+                if r.status != 200:
+                    return web.Response(status=404)
                 return web.Response(body=await r.read(), content_type=r.headers.get("Content-Type", "image/jpeg"))
         except Exception as e:
             log.warning("event_preview error: %s", e)
@@ -3059,28 +3364,138 @@ async def event_preview(request):
 # Запуск
 # ---------------------------------------------------------------------------
 async def on_start(app):
-    app["bg"] = asyncio.create_task(bg_loop())
-    app["plog"] = asyncio.create_task(plog_loop())
-    app["intercom"] = asyncio.create_task(intercom_loop())
-    app["mqtt"] = asyncio.create_task(mqtt_loop())
-    app["cleanup"] = asyncio.create_task(cleanup_loop())
-    asyncio.create_task(get_flat_id_cached())
-    asyncio.create_task(init_recent_events())
+    try:
+        await asyncio.to_thread(_cleanup_stale_dvr_temps)
+    except Exception as e:
+        log.warning("stale DVR temp cleanup failed: %s", e)
+    app["bg"] = _spawn_bg_task(bg_loop())
+    app["plog"] = _spawn_bg_task(plog_loop())
+    app["intercom"] = _spawn_bg_task(intercom_loop())
+    app["mqtt"] = _spawn_bg_task(mqtt_loop())
+    app["cleanup"] = _spawn_bg_task(cleanup_loop())
+    _spawn_bg_task(get_flat_id_cached())
+    _spawn_bg_task(init_recent_events())
 
 
 async def on_stop(app):
+    tasks = []
+    seen = set()
     for name in ("bg", "plog", "intercom", "mqtt", "cleanup"):
         t = app.get(name)
-        if t and not t.done():
+        if t and id(t) not in seen:
+            seen.add(id(t))
+            tasks.append(t)
+    for t in list(_bg_tasks) + list(_flash_tasks.values()):
+        if t and id(t) not in seen:
+            seen.add(id(t))
+            tasks.append(t)
+    for t in tasks:
+        if not t.done():
             t.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
     for s in (_api_session, _stream_session):
         if s and not s.closed:
             await s.close()
 
 
-app = web.Application()
+PROTECTED_PATH_PREFIXES = (
+    "/open_door",
+    "/guest_access",
+    "/auth/tok",
+    "/auth/req",
+    "/auth/chk",
+    "/refresh",
+    "/debug_api",
+    "/door_events",
+    "/people",
+    "/archive",
+    "/face_img",
+    "/unknown_img",
+    "/event_preview",
+)
+
+
+def _is_protected_path(path: str) -> bool:
+    for prefix in PROTECTED_PATH_PREFIXES:
+        if path == prefix or path.startswith(prefix + "/"):
+            return True
+    return False
+
+
+def _request_api_token(request) -> str:
+    auth = (request.headers.get("Authorization") or "").strip()
+    if auth.lower().startswith("bearer "):
+        return auth[7:].strip()
+    api_key = (request.headers.get("X-API-Key") or "").strip()
+    if api_key:
+        return api_key
+    return (request.cookies.get(API_COOKIE_NAME) or "").strip()
+
+
+def _api_token_matches(value) -> bool:
+    if not value or not API_TOKEN:
+        return False
+    try:
+        return hmac.compare_digest(str(value).encode("utf-8"), API_TOKEN.encode("utf-8"))
+    except Exception:
+        return False
+
+
+def _url_without_token(request) -> str:
+    pairs = urllib.parse.parse_qsl(request.rel_url.raw_query_string, keep_blank_values=True)
+    filtered = [(k, v) for k, v in pairs if k not in ("token", "api_token")]
+    location = request.rel_url.raw_path or "/"
+    if filtered:
+        location = f"{location}?{urllib.parse.urlencode(filtered)}"
+    return location
+
+
+def _add_security_headers(resp):
+    resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+    resp.headers.setdefault("X-Frame-Options", "DENY")
+    return resp
+
+
+@web.middleware
+async def security_middleware(request, handler):
+    if API_TOKEN:
+        if request.method == "GET":
+            query_tokens = (request.query.get("token"), request.query.get("api_token"))
+            if any(_api_token_matches(tok) for tok in query_tokens if tok):
+                resp = web.Response(
+                    status=302,
+                    headers={"Location": _url_without_token(request), "Cache-Control": "no-store"},
+                )
+                resp.set_cookie(
+                    API_COOKIE_NAME,
+                    API_TOKEN,
+                    httponly=True,
+                    samesite="Strict",
+                    path="/",
+                )
+                return _add_security_headers(resp)
+        if _is_protected_path(request.path):
+            provided = _request_api_token(request)
+            if not _api_token_matches(provided):
+                return _add_security_headers(
+                    web.json_response(
+                        {"ok": False, "error": "unauthorized"},
+                        status=401,
+                        headers={"WWW-Authenticate": "Bearer"},
+                    )
+                )
+    try:
+        resp = await handler(request)
+    except web.HTTPException as ex:
+        raise _add_security_headers(ex)
+    return _add_security_headers(resp)
+
+
+app = web.Application(middlewares=[security_middleware])
 app.add_routes([
     web.get("/", list_cams),
+    web.get("/health", health),
     web.get("/cameras", list_cams),
     web.get("/go2rtc.yaml", go2rtc_cfg),
     web.get("/auth", auth_ui),

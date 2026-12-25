@@ -63,7 +63,7 @@ data: [{
   `allowDoorCode` (`"t"`/`"f"`), `doorCode` (код квартиры), `CMS` (`"t"`/`"f"`),
   `VoIP` (`"t"`/`"f"`), `autoOpen` (`"YYYY-MM-DD HH:MM:SS"`), **`whiteRabbit`** (`"0"`).
 - Запись: `{"flatId": "<id>", "settings": {"<KEY>": "<VALUE>"}}`.
-- `whiteRabbit` — поле присутствует в ответе, но в аддоне пока не используется.
+- `whiteRabbit` — поле в ответе/настройках домофона, в аддоне выведено как MQTT-переключатель `white_rabbit` (`proxy.py`, `publish_discovery`/`handle_command`).
 
 ### `POST /api/address/plog`
 Журнал событий: `{"flatId": "<id>", "day": "YYYY-MM-DD"}` (по МСК).
@@ -188,8 +188,7 @@ https://fl4.lanta-io.ru:8443/<stream_id>/index-<unix_start>-<unix_end>.m3u8?toke
 3. **Срок жизни токена камеры ≈ 3 часа** — подтверждает необходимость периодического
    `refresh_cameras` (сейчас `refresh_interval`, по умолчанию 5400 с = 1.5 ч — ок, но
    можно подстраховаться перезапросом при `403`).
-4. **`whiteRabbit`** — лишнее поле в настройках `intercom`, пока не выведено в аддон
-   (потенциальный новый `switch`).
+4. **`whiteRabbit`** — реализован как MQTT-переключатель `white_rabbit` (`switch/white_rabbit/state`/`set`, запись `whiteRabbit` в `/api/address/intercom`).
 5. **`roommates[].type`** — можно помечать «владельца» в базе телефонов.
 6. **`previewType` целочисленный** (`0`/`2`) — учитывать при парсинге (не сравнивать со
    строкой `"0"`).
