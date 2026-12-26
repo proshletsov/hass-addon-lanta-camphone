@@ -351,7 +351,7 @@ async def people_save(request):
         v = data.get(k)
         if isinstance(v, (list, tuple)):
             v = v[0] if v else ""
-        return str(v).strip()
+        return "" if v is None else str(v).strip()
 
     # ручное добавление ключа / телефона
     ak_id = _val("addkey_id")
@@ -451,7 +451,7 @@ async def people_add_face(request):
         v = data.get(k)
         if isinstance(v, (list, tuple)):
             v = v[0] if v else ""
-        return str(v).strip()
+        return "" if v is None else str(v).strip()
 
     face_id = _val("face_id")
     uuid_val = _val("uuid")
@@ -647,7 +647,7 @@ async def _archive_form_params(request):
         v = data.get(k)
         if isinstance(v, (list, tuple)):
             v = v[0] if v else ""
-        return str(v).strip()
+        return "" if v is None else str(v).strip()
 
     cam_id = C._parse_int(_v("cam") or 0, "cam", default=0)
     duration = C._parse_int(_v("duration") or 30, "duration", default=30)
@@ -748,7 +748,7 @@ async def open_door_http(request):
         v = data.get(k)
         if isinstance(v, (list, tuple)):
             v = v[0] if v else ""
-        return str(v).strip()
+        return "" if v is None else str(v).strip()
 
     dom = _g("domophoneId")
     alias = _g("door").lower()
