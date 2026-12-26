@@ -28,25 +28,41 @@ skip() { printf 'SKIP %s\n' "$1"; }
 
 [ -f "$SRC/proxy.py" ] || { echo "нет $SRC/proxy.py"; exit 1; }
 
-# 1. Синтаксис и AST Python (без записи __pycache__ в репозиторий)
-if python3 - "$SRC/proxy.py" <<'PY'
-import ast, sys
-path = sys.argv[1]
-with open(path, encoding="utf-8") as f:
-    src = f.read()
-ast.parse(src, path)
-compile(src, path, "exec")
+# 1. Синтаксис и AST Python (proxy.py + все модули lanta_proxy, без записи __pycache__)
+if python3 - "$SRC" <<'PY'
+import ast, glob, os, sys
+src = sys.argv[1]
+paths = [os.path.join(src, "proxy.py")] + sorted(glob.glob(os.path.join(src, "lanta_proxy", "*.py")))
+if len(paths) < 2:
+    sys.stderr.write("lanta_proxy/*.py не найдены\n")
+    raise SystemExit(1)
+for path in paths:
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+    ast.parse(text, path)
+    compile(text, path, "exec")
 PY
-then ok "1. AST + compile proxy.py"; else fail "1. AST/compile proxy.py"; fi
+then ok "1. AST + compile proxy.py + lanta_proxy/*.py"; else fail "1. AST/compile proxy.py + lanta_proxy/*.py"; fi
 
-# 2. Версия: config.yaml == VERSION в proxy.py == верхний пункт CHANGELOG == документация
+# 1b. Структура пакета lanta_proxy
+MISSING_MODULES=""
+for m in __init__.py config.py state.py storage.py lanta_api.py media.py events.py mqtt_bridge.py web.py; do
+  [ -f "$SRC/lanta_proxy/$m" ] || MISSING_MODULES="$MISSING_MODULES $m"
+done
+if [ -z "$MISSING_MODULES" ]; then
+  ok "1b. структура пакета lanta_proxy (9 модулей)"
+else
+  fail "1b. в lanta_proxy отсутствуют:$MISSING_MODULES"
+fi
+
+# 2. Версия: config.yaml == VERSION в lanta_proxy/__init__.py == верхний пункт CHANGELOG == документация
 CFG_V=$(grep -m1 '^version:' "$SRC/config.yaml" | tr -dc '0-9.')
-PY_V=$(grep -m1 '^VERSION = ' "$SRC/proxy.py" | tr -dc '0-9.')
+PY_V=$(grep -m1 '^VERSION = ' "$SRC/lanta_proxy/__init__.py" | tr -dc '0-9.')
 CL_V=$(grep -m1 -oE '^## \[[0-9.]+' "$SRC/CHANGELOG.md" | tr -dc '0-9.')
 if [ -n "$CFG_V" ] && [ "$CFG_V" = "$PY_V" ] && [ "$CFG_V" = "$CL_V" ]; then
   ok "2. версия согласована ($CFG_V)"
 else
-  fail "2. версии расходятся: config.yaml=$CFG_V proxy.py=$PY_V CHANGELOG=$CL_V"
+  fail "2. версии расходятся: config.yaml=$CFG_V lanta_proxy/__init__.py=$PY_V CHANGELOG=$CL_V"
 fi
 
 check_doc_version() {
@@ -109,6 +125,8 @@ fi
 "$VENV/bin/pip" install -q aiohttp aiomqtt >/dev/null 2>&1 || fail "3a. pip install aiohttp aiomqtt"
 mkdir -p /tmp/opencode/lanta-data
 cp "$SRC/proxy.py" /tmp/opencode/lanta-smoke.py
+rm -rf /tmp/opencode/lanta_proxy
+cp -r "$SRC/lanta_proxy" /tmp/opencode/lanta_proxy
 
 ( cd /tmp/opencode && PORT=$PORT "$VENV/bin/python" lanta-smoke.py >"$LOG" 2>&1 & echo $! >/tmp/opencode/lanta-smoke.pid )
 sleep 6

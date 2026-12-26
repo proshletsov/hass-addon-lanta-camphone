@@ -6,5 +6,6 @@ RUN apk add --no-cache python3 py3-pip jq ffmpeg curl && \
 
 COPY rootfs /
 COPY proxy.py /proxy.py
+COPY lanta_proxy /lanta_proxy
 RUN sed -i 's/\r$//' /etc/services.d/lanta-cam-proxy/run && \
     chmod +x /etc/services.d/lanta-cam-proxy/run

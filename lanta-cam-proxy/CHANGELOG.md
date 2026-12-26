@@ -1,5 +1,13 @@
 # Changelog
 
+## [2.9.0] — 2026-12-25
+
+- Архитектурный рефакторинг: монолит `proxy.py` разбит на пакет `lanta-cam-proxy/lanta_proxy/`: `config` (env/options, пути, константы, API_TOKEN, HMAC-cookie, `redact_url`), `state` (единое состояние, семафоры/очереди/блокировки, трекер фоновых задач, init/cleanup), `storage` (атомарный JSON `0600`, auth/people/unknown/guest/watermark, архив и очистка), `lanta_api` (`LantaResolver`, сессии, `api_post`, камеры, `fetch_plog`, домофон/гостевой доступ), `media` (`FFMPEG_BG_SEM`, изоляция окружения и process group, JPEG/DVR/потоки, `_TempFileResponse`), `events` (индекс лиц, дедупликация 35/180 с, `plog`/`process_events`/`finalize_event`, фоновая догрузка медиа), `mqtt_bridge` (очередь, Auto-Discovery, коммутаторы, команды), `web` (все HTTP-маршруты, HTML, auth/CSRF middleware, валидация) и `__init__.py` (`VERSION = "2.9.0"`).
+- `lanta-proxy/proxy.py` остался тонким оркестратором и точкой входа `python3 /proxy.py`: собирает `aiohttp.Application`, регистрирует маршруты `web.build_routes()`, управляет `on_start`/`on_stop` и `web.run_app`; сохранён реэкспорт ключевых функций/переменных (включая совместимость monkeypatch-атрибутов `proxy.*`) для существующих тестов и внешних импортов.
+- Сборка: в `Dockerfile` добавлен `COPY lanta_proxy /lanta_proxy` рядом с `COPY proxy.py /proxy.py`; `smoke-lanta.sh` компилирует все модули пакета, проверяет структуру `lanta_proxy/` и берёт версию из `lanta_proxy/__init__.py`.
+- Тесты: добавлены `tests/test_package.py` (импорты всех модулей `lanta_proxy.*`, реэкспорты `proxy`, маршруты, атомарная запись, task-трекер, MQTT discovery, индекс лиц, архив, open_door), существующие тесты `tests/` проходят без изменений.
+- Синхронизирована версия 2.9.0 в конфигурации, пакете, документации и зеркалах.
+
 ## [2.8.0] — 2026-12-25
 
 - Persistent watermark `plog`: `/data/plog_watermark.json` (`last_uuid`, `last_ts`, `day`) загружается при старте и атомарно сохраняется с правами `0600`; `poll_plog()` не переигрывает уже обработанные события после рестарта и при усечении журнала.

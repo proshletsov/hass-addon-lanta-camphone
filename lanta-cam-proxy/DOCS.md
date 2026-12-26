@@ -1,15 +1,20 @@
-# Lanta Camera Proxy — Документация (v2.8.0)
+# Lanta Camera Proxy — Документация (v2.9.0)
 
 Прокси-сервер для камер видеонаблюдения и домофонов провайдера **ЛанТа** (`mobile.lanta-net.ru`) с авторизацией по звонку или токену.
 
 Начиная с **2.5.1** поддерживается интеграция домофона через **MQTT Auto-Discovery**: устройство
 «Домофон LanTa» появляется в Home Assistant автоматически, без правки `configuration.yaml`.
 
-Версия **2.8.0** — стабильность событий и эксплуатации: persistent watermark `plog`, семафор и изоляция окружения `ffmpeg`, подписанная сессионная cookie с проверкой `Origin`/`Referer`, `build.yaml`, pytest-тесты и обновлённый smoke. Версия **2.7.7** — патч безопасности: эндпоинт `/dvr_clip` добавлен в список защищаемых при включённом `api_token`; версия **2.7.6** — багфикс-релиз: устойчивые MQTT-реконнекты, безопасная валидация веб-эндпоинтов и файлов, опциональный `api_token`, атомарные записи состояния и исправления `plog`/фоновых задач. Ниже в разделе «Что нового» — полный список изменений от 2.5.1 до 2.8.0.
+Версия **2.9.0** — архитектурный рефакторинг: монолит `proxy.py` разбит на пакет `lanta_proxy/` (`config`, `state`, `storage`, `lanta_api`, `media`, `events`, `mqtt_bridge`, `web`) с тонким оркестратором `proxy.py` и полной обратной совместимостью реэкспортов. Версия **2.8.0** — стабильность событий и эксплуатации: persistent watermark `plog`, семафор и изоляция окружения `ffmpeg`, подписанная сессионная cookie с проверкой `Origin`/`Referer`, `build.yaml`, pytest-тесты и обновлённый smoke. Версия **2.7.7** — патч безопасности: эндпоинт `/dvr_clip` добавлен в список защищаемых при включённом `api_token`; версия **2.7.6** — багфикс-релиз: устойчивые MQTT-реконнекты, безопасная валидация веб-эндпоинтов и файлов, опциональный `api_token`, атомарные записи состояния и исправления `plog`/фоновых задач. Ниже в разделе «Что нового» — полный список изменений от 2.5.1 до 2.9.0.
 
 ---
 
-## 0. Что нового (2.5.1 → 2.8.0)
+## 0. Что нового (2.5.1 → 2.9.0)
+
+**2.9.0**
+- Модульная архитектура: `lanta_proxy/__init__.py` (`VERSION = "2.9.0"`), `config.py` (env/options, пути `/data/...`, `API_HOST`/`API_IP`, интервалы, `API_TOKEN`, HMAC-cookie, `redact_url`), `state.py` (единое состояние, `door_state`/`cameras`/`people`/`unknown_faces`/`last_seen`/`faces_cache`/`mqtt_out`, `_bg_tasks`/`_flash_tasks`, блокировки, init/cleanup), `storage.py` (атомарный JSON `0600`, auth/people/unknown/guest/watermark, архив и ротация), `lanta_api.py` (`LantaResolver`, сессии `api_sess`/`http_sess`, `api_post`, камеры, `fetch_plog`, `poll_intercom`, гостевой доступ и открытие дверей), `media.py` (`FFMPEG_BG_SEM`, `_kill_process_group`, изоляция окружения `ffmpeg`, JPEG/DVR-клипы, `_TempFileResponse`, `proxy_stream`/`proxy_ts`), `events.py` (индекс лиц, дедупликация 35/180 с, `process_events`/`poll_plog`/`finalize_event`, фоновая догрузка медиа), `mqtt_bridge.py` (`mqtt_loop`/publisher/receiver, Auto-Discovery, `publish_switches`/`publish_sensor_state`, `flash_binary`, `handle_command`), `web.py` (все HTTP-маршруты и HTML, auth/CSRF middleware, валидация).
+- `proxy.py` — тонкий оркестратор сборки `aiohttp.Application`, регистрации маршрутов, `on_start`/`on_stop` и `web.run_app`; сохраняет точку входа `python3 /proxy.py` и реэкспорт ключевых функций/переменных для тестов и внешних импортов.
+- `Dockerfile`: добавлен `COPY lanta_proxy /lanta_proxy`; `smoke-lanta.sh` проверяет структуру пакета, компилирует все модули и берёт версию из `lanta_proxy/__init__.py`; добавлены тесты пакета и реэкспортов в `tests/test_package.py`.
 
 **2.8.0**
 - Persistent watermark `plog` (`/data/plog_watermark.json`: `last_uuid`, `last_ts`, `day`): загрузка при старте, атомарное сохранение `0600`, защита от повторной обработки уведомлений/DVR-клипов после рестарта и при усечении журнала.
