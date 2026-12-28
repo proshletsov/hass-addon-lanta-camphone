@@ -1,5 +1,5 @@
 name: "Lanta Camera Proxy"
-version: "2.9.0"
+version: "2.9.1"
 slug: "lanta-cam-proxy-local"
 description: "Прокси камер LanTa (mobile.lanta-net.ru) + домофон через MQTT Auto-Discovery + архив"
 arch:
@@ -17,6 +17,7 @@ options:
   phone: ""
   bearer_token: ""
   api_token: ""
+  allow_unauthenticated: false
   house_id: ""
   flat_id: ""
   refresh_interval: 5400
@@ -31,10 +32,13 @@ options:
   storage_mode: "external"
   external_storage_path: "/media/Lanta_Archive"
   archive_retention_days: 90
+  insecure_media_tls: false
+  public_base_url: ""
 schema:
   phone: str?
   bearer_token: str?
   api_token: password?
+  allow_unauthenticated: bool
   house_id: str?
   flat_id: str?
   refresh_interval: int
@@ -49,4 +53,6 @@ schema:
   storage_mode: list(local|external)
   external_storage_path: str
   archive_retention_days: int(0,3650)
+  insecure_media_tls: bool
+  public_base_url: str?
 panel_icon: mdi:cctv

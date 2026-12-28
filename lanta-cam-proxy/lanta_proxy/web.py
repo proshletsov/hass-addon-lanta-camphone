@@ -27,7 +27,7 @@ from .config import log
 # ---------------------------------------------------------------------------
 @web.middleware
 async def security_middleware(request, handler):
-    if C.API_TOKEN:
+    if C.API_TOKEN and not C.ALLOW_UNAUTHENTICATED:
         if request.method == "GET":
             query_tokens = (request.query.get("token"), request.query.get("api_token"))
             if any(C._api_token_matches(tok) for tok in query_tokens if tok):
@@ -170,32 +170,43 @@ async def debug_api(request):
     return web.json_response(res)
 
 
+def _request_base_url(request) -> str:
+    """public_base_url (если валиден) или строго провалидированный Host."""
+    pub = (C.PUBLIC_BASE_URL or "").strip() if isinstance(C.PUBLIC_BASE_URL, str) else ""
+    if pub and C._valid_public_base_url(pub):
+        return pub.rstrip("/")
+    host = request.headers.get("Host", "")
+    if not C._valid_host_header(host):
+        raise web.HTTPBadRequest(text="invalid Host header")
+    return f"http://{host}"
+
+
 async def list_cams(request):
-    h = request.headers.get("Host", f"0.0.0.0:{C.PORT}")
+    h = _request_base_url(request)
     res = []
     for k, v in S.cameras.items():
         res.append({
             "id": k,
             "title": v["title"],
-            "stream": f"http://{h}/stream/{k}/index.m3u8",
-            "ts": f"http://{h}/ts/{k}",
-            "preview": f"http://{h}/preview/{k}",
+            "stream": f"{h}/stream/{k}/index.m3u8",
+            "ts": f"{h}/ts/{k}",
+            "preview": f"{h}/preview/{k}",
         })
     return web.json_response({
         "cameras": res,
         "last_refresh": S.last_refresh,
-        "auth_url": f"http://{h}/auth",
+        "auth_url": f"{h}/auth",
     })
 
 
 async def go2rtc_cfg(request):
-    h = request.headers.get("Host", f"0.0.0.0:{C.PORT}")
+    h = _request_base_url(request)
     lines = ["streams:"]
     for k, v in S.cameras.items():
         # MPEG-TS с выровненными таймстампами: стабильная запись роликов уведомлений
         # и плавный WebRTC/MSE в Home Assistant.
         title = re.sub(r"[\r\n]+", " ", str(v.get("title") or ""))
-        lines.append(f"  cam_{k}: http://{h}/ts/{k} # {title}")
+        lines.append(f"  cam_{k}: {h}/ts/{k} # {title}")
     return web.Response(text="\n".join(lines) + "\n", content_type="text/yaml")
 
 

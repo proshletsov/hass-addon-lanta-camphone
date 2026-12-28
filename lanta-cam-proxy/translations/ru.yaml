@@ -1,16 +1,61 @@
 configuration:
+  phone:
+    name: Телефон
+    description: "Номер договора ЛанТа (например 79001234567). Можно ввести позже на странице /auth."
+  bearer_token:
+    name: Токен LanTa
+    description: "Готовый токен LanTa (UUID без Bearer), если не используется вход по звонку."
   api_token:
     name: API-токен (защита веб-эндпоинтов)
-    description: "Если задан, привилегированные HTTP-эндпоинты требуют Authorization: Bearer <token> или X-API-Key: <token>. Пусто — проверка отключена."
+    description: "Если задан, привилегированные HTTP-эндпоинты требуют Authorization: Bearer <token> или X-API-Key: <token>. Если пусто и allow_unauthenticated выключен, токен автоматически создаётся в /data/api_token (0600)."
+  allow_unauthenticated:
+    name: Разрешить доступ без авторизации
+    description: "true — отключить проверку API-токена для HTTP-эндпоинтов (небезопасно, только для доверенной локальной сети). По умолчанию false."
+  house_id:
+    name: ID дома
+    description: "ID дома (можно несколько через запятую). Оставьте пустым для автоопределения."
+  flat_id:
+    name: ID квартиры
+    description: "ID квартиры. Оставьте пустым для автоопределения."
+  refresh_interval:
+    name: Интервал обновления камер (сек)
+    description: "Как часто обновлять ссылки и токены камер, в секундах."
+  plog_poll_interval:
+    name: Интервал опроса событий (сек)
+    description: "Как часто опрашивать журнал событий домофона, в секундах."
+  dedup_window:
+    name: Окно дедупликации (сек)
+    description: "Окно группировки одного прохода (двор → подъезд → лифт), в секундах."
+  mqtt_host:
+    name: MQTT-хост
+    description: "Адрес MQTT-брокера. Пусто — взять автоматически у Supervisor."
+  mqtt_port:
+    name: MQTT-порт
+    description: "Порт MQTT-брокера (по умолчанию 1883)."
+  mqtt_user:
+    name: MQTT-логин
+    description: "Имя пользователя MQTT (если требуется брокером)."
+  mqtt_pass:
+    name: MQTT-пароль
+    description: "Пароль пользователя MQTT."
   archive_enabled:
     name: Сохранять фото и логи событий
-    description: Включить архивирование фото и логов событий домофона.
+    description: "Включить архивирование фото и логов событий домофона."
+  auto_save_dvr_clip:
+    name: Автосохранение DVR-клипов
+    description: "Автоматически сохранять 15-секундный MP4-клип из облачного DVR по событиям домофона."
   storage_mode:
     name: Хранилище архива
     description: "local — в /media/lanta, external — в путь из параметра «Путь к внешнему хранилищу»."
   external_storage_path:
     name: Путь к внешнему хранилищу
-    description: Путь к примонтированной SMB-шаре (например /media/Lanta_Archive).
+    description: "Путь к примонтированной SMB-шаре (например /media/Lanta_Archive)."
   archive_retention_days:
     name: Срок хранения (дней)
-    description: Через сколько дней удалять старые фото. 0 — хранить бессрочно.
+    description: "Через сколько дней удалять старые фото и видео. 0 — хранить бессрочно."
+  insecure_media_tls:
+    name: Отключить проверку TLS для медиа
+    description: "true — отключить проверку сертификата TLS для потоков камер (CERT_NONE). По умолчанию false — TLS проверяется."
+  public_base_url:
+    name: Публичный базовый URL
+    description: "Необязательный внешний адрес вида https://host[:port] для ссылок в /go2rtc.yaml и /cameras. Если пусто или невалиден, используется проверенный заголовок Host."

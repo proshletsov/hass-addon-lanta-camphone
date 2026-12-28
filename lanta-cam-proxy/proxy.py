@@ -371,6 +371,8 @@ sys.modules[__name__].__class__ = _ProxyCompatModule
 # ---------------------------------------------------------------------------
 async def on_start(app):
     _state.init_state()
+    _config.ensure_api_token()
+    _config.log_security_warnings()
     try:
         await asyncio.to_thread(_media._cleanup_stale_dvr_temps)
     except Exception as e:

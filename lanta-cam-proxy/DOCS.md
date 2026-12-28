@@ -1,15 +1,23 @@
-# Lanta Camera Proxy — Документация (v2.9.0)
+# Lanta Camera Proxy — Документация (v2.9.1)
 
 Прокси-сервер для камер видеонаблюдения и домофонов провайдера **ЛанТа** (`mobile.lanta-net.ru`) с авторизацией по звонку или токену.
 
 Начиная с **2.5.1** поддерживается интеграция домофона через **MQTT Auto-Discovery**: устройство
 «Домофон LanTa» появляется в Home Assistant автоматически, без правки `configuration.yaml`.
 
-Версия **2.9.0** — архитектурный рефакторинг: монолит `proxy.py` разбит на пакет `lanta_proxy/` (`config`, `state`, `storage`, `lanta_api`, `media`, `events`, `mqtt_bridge`, `web`) с тонким оркестратором `proxy.py` и полной обратной совместимостью реэкспортов. Версия **2.8.0** — стабильность событий и эксплуатации: persistent watermark `plog`, семафор и изоляция окружения `ffmpeg`, подписанная сессионная cookie с проверкой `Origin`/`Referer`, `build.yaml`, pytest-тесты и обновлённый smoke. Версия **2.7.7** — патч безопасности: эндпоинт `/dvr_clip` добавлен в список защищаемых при включённом `api_token`; версия **2.7.6** — багфикс-релиз: устойчивые MQTT-реконнекты, безопасная валидация веб-эндпоинтов и файлов, опциональный `api_token`, атомарные записи состояния и исправления `plog`/фоновых задач. Ниже в разделе «Что нового» — полный список изменений от 2.5.1 до 2.9.0.
+Версия **2.9.1** — security-релиз по аудиту: авторизация HTTP по умолчанию (автогенерация `/data/api_token` с правами `0600` или явная опция `allow_unauthenticated`), раздельные TLS-сессии (`insecure_media_tls`), loopback-прокси для `ffmpeg` без `cam_token` в argv, таймауты/лимит/whitelist `/stream`, валидация `Host` и `public_base_url`, `SUPERVISOR_TOKEN` через stdin, полные переводы. Версия **2.9.0** — архитектурный рефакторинг: монолит `proxy.py` разбит на пакет `lanta_proxy/` (`config`, `state`, `storage`, `lanta_api`, `media`, `events`, `mqtt_bridge`, `web`) с тонким оркестратором `proxy.py` и полной обратной совместимостью реэкспортов. Версия **2.8.0** — стабильность событий и эксплуатации: persistent watermark `plog`, семафор и изоляция окружения `ffmpeg`, подписанная сессионная cookie с проверкой `Origin`/`Referer`, `build.yaml`, pytest-тесты и обновлённый smoke. Версия **2.7.7** — патч безопасности: эндпоинт `/dvr_clip` добавлен в список защищаемых; версия **2.7.6** — багфикс-релиз: устойчивые MQTT-реконнекты, безопасная валидация веб-эндпоинтов и файлов, опциональный `api_token`, атомарные записи состояния и исправления `plog`/фоновых задач. Ниже в разделе «Что нового» — полный список изменений от 2.5.1 до 2.9.1.
 
 ---
 
-## 0. Что нового (2.5.1 → 2.9.0)
+## 0. Что нового (2.5.1 → 2.9.1)
+
+**2.9.1**
+- Авторизация HTTP по умолчанию: если `api_token` пуст и `allow_unauthenticated` выключен, при старте токен загружается из `/data/api_token` или генерируется (`secrets.token_urlsafe(32)`) и атомарно сохраняется с правами `0600`; в лог пишется только путь. При `allow_unauthenticated: true` проверка токена отключается с одним предупреждением в логе.
+- TLS: основная сессия (`http_sess`: превью, фото лиц, события) всегда проверяет сертификат; отдельная потоковая сессия (`media_sess`) использует `CERT_NONE` только при `insecure_media_tls: true` (default `false`). Все сессии закрываются при остановке.
+- `cam_token` убран из argv всех 4 запусков `ffmpeg`: единый helper `_spawn_ffmpeg` + одноразовый loopback-прокси на `127.0.0.1` со случайным секретным сегментом пути; ресурс освобождается при завершении/падении/таймауте процесса.
+- `/stream`: `ClientTimeout(total=None, connect=10, sock_read=30)`, whitelist расширений (`.m3u8`, `.ts`, `.m4s`, `.mp4`, `.jpg`, `.jpeg`, `.png`), лимит размера конечных ответов (`STREAM_MAX_BYTES`, 413 при превышении), 502 при ошибке upstream; потоковый `/ts` не ограничивается.
+- `Host` для `/go2rtc.yaml` и `/cameras` валидируется строго (`hostname[:port]` / `[ipv6][:port]`, иначе 400); опция `public_base_url` (http/https) переопределяет базовый URL.
+- `run.sh`: `SUPERVISOR_TOKEN` передаётся в `curl` через `-K -` (stdin), не через argv. Переводы ru/en дополнены до всех 20 опций.
 
 **2.9.0**
 - Модульная архитектура: `lanta_proxy/__init__.py` (`VERSION = "2.9.0"`), `config.py` (env/options, пути `/data/...`, `API_HOST`/`API_IP`, интервалы, `API_TOKEN`, HMAC-cookie, `redact_url`), `state.py` (единое состояние, `door_state`/`cameras`/`people`/`unknown_faces`/`last_seen`/`faces_cache`/`mqtt_out`, `_bg_tasks`/`_flash_tasks`, блокировки, init/cleanup), `storage.py` (атомарный JSON `0600`, auth/people/unknown/guest/watermark, архив и ротация), `lanta_api.py` (`LantaResolver`, сессии `api_sess`/`http_sess`, `api_post`, камеры, `fetch_plog`, `poll_intercom`, гостевой доступ и открытие дверей), `media.py` (`FFMPEG_BG_SEM`, `_kill_process_group`, изоляция окружения `ffmpeg`, JPEG/DVR-клипы, `_TempFileResponse`, `proxy_stream`/`proxy_ts`), `events.py` (индекс лиц, дедупликация 35/180 с, `process_events`/`poll_plog`/`finalize_event`, фоновая догрузка медиа), `mqtt_bridge.py` (`mqtt_loop`/publisher/receiver, Auto-Discovery, `publish_switches`/`publish_sensor_state`, `flash_binary`, `handle_command`), `web.py` (все HTTP-маршруты и HTML, auth/CSRF middleware, валидация).
@@ -102,7 +110,8 @@
 |----------|-----|-----------|----------|
 | `phone` | str? | `""` | Номер договора ЛанТа (`79001234567`). Можно ввести позже на `/auth`. |
 | `bearer_token` | str? | `""` | Готовый токен (UUID без `Bearer`), если не хотите вход по звонку. |
-| `api_token` | password? | `""` | Если задан, привилегированные HTTP-эндпоинты требуют `Authorization: Bearer <token>` или `X-API-Key: <token>`. Для входа в браузере откройте `?token=<API_TOKEN>` (или `?api_token=<API_TOKEN>`): установится подписанная HttpOnly SameSite=Strict cookie `lanta_api_session` (30 дней) и произойдёт редирект на тот же путь без токена в URL. Пусто — проверка отключена. |
+| `api_token` | password? | `""` | Если задан, привилегированные HTTP-эндпоинты требуют `Authorization: Bearer <token>` или `X-API-Key: <token>`; вход в браузере через `?token=<API_TOKEN>` (или `?api_token=...`) устанавливает подписанную HttpOnly SameSite=Strict cookie `lanta_api_session` (30 дней). Если пусто и `allow_unauthenticated` выключен, токен автоматически создаётся в `/data/api_token` (`0600`). |
+| `allow_unauthenticated` | bool | `false` | `true` — отключить проверку API-токена (небезопасно, только для доверенной LAN); в лог пишется одно предупреждение. |
 | `house_id` | str? | `""` | ID дома (несколько через запятую). Оставьте пустым для автоопределения. |
 | `flat_id` | str? | `""` | ID квартиры. Оставьте пустым для автоопределения. |
 | `refresh_interval` | int | `5400` | Интервал обновления ссылок камер (сек). |
@@ -117,6 +126,8 @@
 | `storage_mode` | list | `external` | `local` — архив в `/media/lanta`; `external` — в `external_storage_path`. |
 | `external_storage_path` | str | `/media/Lanta_Archive` | Путь к примонтированной SMB-шаре для архива. |
 | `archive_retention_days` | int(0–3650) | `90` | Срок хранения фото и видео в днях; `0` — не удалять старые. |
+| `insecure_media_tls` | bool | `false` | `true` — отключить проверку TLS-сертификата для потоков камер (`CERT_NONE`). По умолчанию TLS проверяется для всех сессий. |
+| `public_base_url` | str? | `""` | Внешний базовый URL вида `http(s)://host[:port]` для ссылок в `/go2rtc.yaml` и `/cameras`. Если пусто/невалиден, используется проверенный `Host`. |
 
 > Параметры MQTT (`mqtt_host`, `mqtt_port`, `mqtt_user`, `mqtt_pass`) можно не заполнять —
 > надстройка забирает настройки брокера у Supervisor автоматически
@@ -138,6 +149,12 @@
 
 Статус «Токен: ДА» и число камер вверху страницы подтверждают успех. Токен хранится
 в `/data/lanta_auth.json` и переживает перезапуск.
+
+**Защита веб-эндпоинтов:** если `api_token` не задан в настройках и `allow_unauthenticated`
+выключен, при первом старте создаётся `/data/api_token` (права `0600`, значение в лог не пишется).
+Используйте его в заголовках `Authorization: Bearer <token>` / `X-API-Key: <token>` или откройте
+страницу с `?token=<token>` для установки cookie. Чтобы сознательно отключить проверку, задайте
+`allow_unauthenticated: true` (аддон напишет предупреждение в лог).
 
 ---
 
@@ -295,16 +312,18 @@ Assistant. Прямой HLS-прокси `/stream/{cam_id}/index.m3u8` сохр�
 | `/refresh` | POST | Принудительное обновление камер. |
 | `/debug_api` | GET | Диагностика API (`houseId`, `flatId`). |
 
-> Если задана опция `api_token`, эндпоинты `/open_door`, `/guest_access`, `/auth/tok`,
-> `/auth/req`, `/auth/chk`, `/dvr_clip`, `/refresh`, `/debug_api`, `/door_events`, `/people*`, `/archive*`,
-> `/face_img/*`, `/unknown_img/*`, `/event_preview` требуют заголовок
-> `Authorization: Bearer <token>`, `X-API-Key: <token>` или валидную cookie `lanta_api_session`.
-> Для входа из обычного браузера откройте нужную страницу с `?token=<API_TOKEN>` (или
-> `?api_token=<API_TOKEN>`): на GET-запросе будет установлена подписанная HttpOnly SameSite=Strict
-> cookie `lanta_api_session` (срок 30 дней) и выполнен редирект на тот же путь без токена в URL;
-> дальнейшие GET/POST (включая формы и скачивание архива) работают по cookie. Для мутирующих
-> POST-запросов с cookie проверяется совпадение `Origin`/`Referer` с `Host`. Публичными остаются `/ts/*`,
-> `/stream/*`, `/preview/*`, `/go2rtc.yaml`, `/health` (а также `/`, `/cameras`, `/auth` GET).
+> Защита включена по умолчанию: если `api_token` пуст и `allow_unauthenticated` выключен,
+> используется токен из `/data/api_token` (создаётся автоматически, `0600`). Эндпоинты
+> `/open_door`, `/guest_access`, `/auth/tok`, `/auth/req`, `/auth/chk`, `/dvr_clip`, `/refresh`,
+> `/debug_api`, `/door_events`, `/people*`, `/archive*`, `/face_img/*`, `/unknown_img/*`,
+> `/event_preview` требуют `Authorization: Bearer <token>`, `X-API-Key: <token>` или валидную cookie
+> `lanta_api_session`. Для входа из браузера откройте нужную страницу с `?token=<API_TOKEN>` (или
+> `?api_token=<API_TOKEN>`): установится подписанная HttpOnly SameSite=Strict cookie (30 дней) и
+> произойдёт редирект на тот же путь без токена в URL. Для мутирующих POST с cookie проверяется
+> совпадение `Origin`/`Referer` с `Host`. Публичными остаются `/ts/*`, `/stream/*`, `/preview/*`,
+> `/go2rtc.yaml`, `/health` (а также `/`, `/cameras`, `/auth` GET).
+> Для `/go2rtc.yaml` и `/cameras` базовый URL берётся из `public_base_url` (если валиден) или
+> из строго проверенного заголовка `Host`; невалидный `Host` → HTTP 400.
 
 ---
 

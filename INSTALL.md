@@ -1,10 +1,14 @@
-# Lanta Camera Proxy v2.9.0 — Установка и настройка
+# Lanta Camera Proxy v2.9.1 — Установка и настройка
 
 Надстройка Home Assistant для камер и домофонов провайдера **ЛанТа** (`mobile.lanta-net.ru`).
+Версия **2.9.1** — security-релиз по аудиту: авторизация HTTP по умолчанию (автогенерация
+`/data/api_token` с правами `0600` или `allow_unauthenticated`), раздельные TLS-сессии
+(`insecure_media_tls`), `cam_token` убран из argv `ffmpeg`, таймауты/лимит/whitelist `/stream`,
+строгая валидация `Host` и `public_base_url`, `SUPERVISOR_TOKEN` через stdin, полные переводы.
 Версия **2.9.0** — архитектурный рефакторинг: монолит `proxy.py` разбит на модульный пакет
 `lanta_proxy/` (`config`, `state`, `storage`, `lanta_api`, `media`, `events`, `mqtt_bridge`, `web`)
 с тонким оркестратором `proxy.py` и полной обратной совместимостью. Версия **2.8.0** — стабильность событий и эксплуатации: persistent watermark `plog`, контроль
-ресурсов `ffmpeg`, подписанные сессионные cookie, `build.yaml` и pytest-тесты. Версия **2.7.7** — патч безопасности: `/dvr_clip` защищён при включённом `api_token` (как и
+ресурсов `ffmpeg`, подписанные сессионные cookie, `build.yaml` и pytest-тесты. Версия **2.7.7** — патч безопасности: `/dvr_clip` защищён (как и
 остальные привилегированные эндпоинты). Версия **2.7.6** — багфикс-релиз: устойчивые MQTT-реконнекты, валидация и защита веб-эндпоинтов,
 опциональный `api_token`, атомарные записи состояния. Интеграция домофона через **MQTT Auto-Discovery**
 (устройство «Домофон LanTa» появляется в Home Assistant автоматически, без правки
@@ -12,7 +16,7 @@
 архив фото/логов, авто-сохранение 15-сек DVR-клипов и страница `/archive`.
 
 > Этот файл — краткое руководство по установке. Полное описание (все опции, эндпоинты,
-> архив, диагностика, история изменений 2.5.1 → 2.9.0) — в [DOCS.md](DOCS.md).
+> архив, диагностика, история изменений 2.5.1 → 2.9.1) — в [DOCS.md](DOCS.md).
 
 ---
 
@@ -32,7 +36,8 @@
 |----------|-----|-----------|----------|
 | `phone` | str? | `""` | Номер договора ЛанТа (`79001234567`). Можно ввести позже на `/auth`. |
 | `bearer_token` | str? | `""` | Готовый токен (UUID без `Bearer`), если не хотите вход по звонку. |
-| `api_token` | password? | `""` | Если задан, привилегированные HTTP-эндпоинты требуют `Authorization: Bearer <token>` или `X-API-Key: <token>`. Для входа в браузере откройте `?token=<API_TOKEN>` (или `?api_token=<API_TOKEN>`): установится подписанная HttpOnly SameSite=Strict cookie `lanta_api_session` (30 дней) и произойдёт редирект без токена в URL. |
+| `api_token` | password? | `""` | Если задан — защищает привилегированные HTTP-эндпоинты (`Authorization: Bearer <token>` / `X-API-Key: <token>` / cookie после `?token=<API_TOKEN>`). Если пусто и `allow_unauthenticated` выключен, токен автоматически создаётся в `/data/api_token` (`0600`). |
+| `allow_unauthenticated` | bool | `false` | `true` — отключить проверку API-токена (небезопасно, только доверенная LAN). |
 | `house_id` | str? | `""` | ID дома (несколько через запятую). Оставьте пустым для автоопределения. |
 | `flat_id` | str? | `""` | ID квартиры. Оставьте пустым для автоопределения. |
 | `refresh_interval` | int | `5400` | Интервал обновления ссылок камер (сек). |
@@ -47,6 +52,8 @@
 | `storage_mode` | list | `external` | `local` — архив в `/media/lanta`; `external` — в `external_storage_path`. |
 | `external_storage_path` | str | `/media/Lanta_Archive` | Путь к примонтированной SMB-шаре для архива. |
 | `archive_retention_days` | int(0–3650) | `90` | Срок хранения фото и видео в днях; `0` — не удалять старые. |
+| `insecure_media_tls` | bool | `false` | `true` — отключить проверку TLS для потоков камер (`CERT_NONE`). По умолчанию TLS проверяется. |
+| `public_base_url` | str? | `""` | Внешний URL `http(s)://host[:port]` для `/go2rtc.yaml` и `/cameras`; при пустом/невалидном используется проверенный `Host`. |
 
 > Параметры MQTT (`mqtt_host`, `mqtt_port`, `mqtt_user`, `mqtt_pass`) можно не заполнять —
 > надстройка забирает настройки брокера у Supervisor автоматически
@@ -68,6 +75,11 @@
 
 Статус «Токен: ДА» и число камер вверху страницы подтверждают успех. Токен хранится
 в `/data/lanta_auth.json` и переживает перезапуск.
+
+Защита веб-эндпоинтов включена по умолчанию: если `api_token` пуст и `allow_unauthenticated`
+выключен, при первом старте создаётся `/data/api_token` (права `0600`). Для входа из браузера
+откройте страницу с `?token=<API_TOKEN>` (установится подписанная cookie); для скриптов
+используйте `Authorization: Bearer <token>` или `X-API-Key: <token>`.
 
 ---
 
@@ -205,15 +217,17 @@ actions:
 | `/refresh` | POST | Принудительное обновление камер. |
 | `/debug_api` | GET | Диагностика API (`houseId`, `flatId`). |
 
-> Если задана опция `api_token`, привилегированные эндпоинты (`/open_door`, `/guest_access`,
+> Защита включена по умолчанию (токен из `/data/api_token`, если `api_token` пуст и
+> `allow_unauthenticated` выключен): привилегированные эндпоинты (`/open_door`, `/guest_access`,
 > `/auth/tok`, `/auth/req`, `/auth/chk`, `/dvr_clip`, `/refresh`, `/debug_api`, `/door_events`, `/people*`,
-> `/archive*`, `/face_img/*`, `/unknown_img/*`, `/event_preview`) требуют заголовок
+> `/archive*`, `/face_img/*`, `/unknown_img/*`, `/event_preview`) требуют
 > `Authorization: Bearer <token>`, `X-API-Key: <token>` или валидную cookie `lanta_api_session`.
 > Для входа из браузера откройте страницу (`/people`, `/archive`, `/auth`, `/door_events`) с
 > `?token=<API_TOKEN>` (или `?api_token=<API_TOKEN>`) — установится подписанная HttpOnly SameSite=Strict
-> cookie (30 дней) и произойдёт редирект на тот же путь без токена в URL; дальнейшие GET/POST работают по
-> cookie. Для мутирующих POST с cookie проверяется совпадение `Origin`/`Referer` с `Host`. `/ts/*`, `/stream/*`, `/preview/*`,
-> `/go2rtc.yaml` и `/health` остаются доступными локально для go2rtc без токена.
+> cookie (30 дней) с редиректом без токена в URL. Для мутирующих POST с cookie проверяется
+> совпадение `Origin`/`Referer` с `Host`. `/ts/*`, `/stream/*`, `/preview/*`,
+> `/go2rtc.yaml` и `/health` остаются публичными для go2rtc; невалидный `Host` для `/go2rtc.yaml`
+> и `/cameras` отклоняется с HTTP 400 (или задайте `public_base_url`).
 
 ---
 

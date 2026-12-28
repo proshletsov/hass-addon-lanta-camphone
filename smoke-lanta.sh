@@ -123,14 +123,16 @@ fi
 # 3. Запуск с пустыми опциями + HTTP-эндпоинты
 [ -x "$VENV/bin/python" ] || python3 -m venv "$VENV" >/dev/null 2>&1
 "$VENV/bin/pip" install -q aiohttp aiomqtt >/dev/null 2>&1 || fail "3a. pip install aiohttp aiomqtt"
-mkdir -p /tmp/opencode/lanta-data
+SMOKE_DATA=/tmp/opencode/lanta-smoke-data
+rm -rf "$SMOKE_DATA"
+mkdir -p "$SMOKE_DATA"
 cp "$SRC/proxy.py" /tmp/opencode/lanta-smoke.py
 rm -rf /tmp/opencode/lanta_proxy
 cp -r "$SRC/lanta_proxy" /tmp/opencode/lanta_proxy
 
-( cd /tmp/opencode && PORT=$PORT "$VENV/bin/python" lanta-smoke.py >"$LOG" 2>&1 & echo $! >/tmp/opencode/lanta-smoke.pid )
+( cd /tmp/opencode && LANTA_DATA_DIR="$SMOKE_DATA" PORT=$PORT "$VENV/bin/python" lanta-smoke.py >"$LOG" 2>&1 & echo $! >/tmp/opencode/lanta-smoke.pid )
 sleep 6
-for u in / /health /go2rtc.yaml /people /archive /auth; do
+for u in / /health /go2rtc.yaml /auth; do
   code=$(curl -s -m4 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT$u")
   case "$code" in
     200) ok "3. GET $u → 200" ;;
@@ -138,6 +140,49 @@ for u in / /health /go2rtc.yaml /people /archive /auth; do
     *)   fail "3. GET $u → $code" ;;
   esac
 done
+for u in /people /archive; do
+  code=$(curl -s -m4 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT$u")
+  case "$code" in
+    401) ok "3. GET $u без токена → 401" ;;
+    *)   fail "3. GET $u без токена → $code (ожидается 401)" ;;
+  esac
+done
+code=$(curl -s -m4 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/stream/1/evil.exe")
+case "$code" in
+  400) ok "3. GET /stream/1/evil.exe (плохое расширение) → 400" ;;
+  *)   fail "3. GET /stream/1/evil.exe → $code (ожидается 400)" ;;
+esac
+code=$(curl -s -m4 -o /dev/null -w '%{http_code}' -H 'Host: evil.example/path' "http://127.0.0.1:$PORT/go2rtc.yaml")
+case "$code" in
+  400) ok "3. GET /go2rtc.yaml с невалидным Host → 400" ;;
+  *)   fail "3. GET /go2rtc.yaml с невалидным Host → $code (ожидается 400)" ;;
+esac
+
+# 3b. Автогенерированный /data/api_token: файл 0600, значение не в логе, доступ по нему
+TOKEN_FILE="$SMOKE_DATA/api_token"
+if [ -s "$TOKEN_FILE" ]; then
+  TOKEN_MODE=$(stat -c '%a' "$TOKEN_FILE" 2>/dev/null || echo "?")
+  if [ "$TOKEN_MODE" = "600" ]; then
+    ok "3b. api_token создан с правами 0600"
+  else
+    fail "3b. api_token права $TOKEN_MODE (ожидается 600)"
+  fi
+  TOKEN_VAL=$(tr -d '\r\n' < "$TOKEN_FILE")
+  if grep -qF "$TOKEN_VAL" "$LOG"; then
+    fail "3b. значение api_token попало в лог"
+  else
+    ok "3b. значение api_token отсутствует в логе"
+  fi
+  for u in /people /archive; do
+    code=$(curl -s -m4 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $TOKEN_VAL" "http://127.0.0.1:$PORT$u")
+    case "$code" in
+      200) ok "3b. GET $u с Bearer-токеном → 200" ;;
+      *)   fail "3b. GET $u с Bearer-токеном → $code" ;;
+    esac
+  done
+else
+  fail "3b. файл $TOKEN_FILE не создан"
+fi
 
 # 4. В логе не должно быть необработанных исключений
 if grep -qE 'Traceback|Unhandled|ERROR' "$LOG"; then

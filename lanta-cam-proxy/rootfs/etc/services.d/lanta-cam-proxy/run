@@ -16,7 +16,12 @@ MQTT_USER=$(jq -r '.mqtt_user // empty' /data/options.json)
 MQTT_PASS=$(jq -r '.mqtt_pass // empty' /data/options.json)
 
 if [ -z "$MQTT_HOST" ] && [ -n "$SUPERVISOR_TOKEN" ]; then
-  MQTT_JSON=$(curl -sS --max-time 10 -H "Authorization: Bearer $SUPERVISOR_TOKEN" http://supervisor/services/mqtt)
+  # Заголовок с токеном передаём curl через stdin (-K -), а не argv.
+  # Убираем CR/LF и экранируем \, " для синтаксиса конфига curl.
+  SUPERVISOR_TOKEN_SAFE=$(printf '%s' "$SUPERVISOR_TOKEN" | tr -d '\r\n' | \
+    sed 's/\\/\\\\/g; s/"/\\"/g')
+  MQTT_JSON=$(printf 'header = "Authorization: Bearer %s"\n' "$SUPERVISOR_TOKEN_SAFE" | \
+    curl -sS --max-time 10 -K - http://supervisor/services/mqtt)
   MQTT_HOST=$(echo "$MQTT_JSON" | jq -r '.data.host // .host // empty')
   MQTT_PORT=$(echo "$MQTT_JSON" | jq -r '.data.port // .port // 1883')
   MQTT_USER=$(echo "$MQTT_JSON" | jq -r '.data.username // .username // empty')

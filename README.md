@@ -1,7 +1,7 @@
 # Lanta Camera Proxy
 
 Прокси-сервер для камер видеонаблюдения и домофонов провайдера **ЛанТа** (`mobile.lanta-net.ru`)
-с авторизацией по звонку или токену. Версия **2.9.0**.
+с авторизацией по звонку или токену. Версия **2.9.1**.
 
 ## Возможности
 
@@ -26,11 +26,13 @@
 ## Быстрый старт
 
 1. Установите надстройку как локальное дополнение.
-2. Запустите и пройдите авторизацию: `http://<IP_ВАШЕГО_HA>:8199/auth`.
-   Если в настройках задан `api_token`, при первом входе из браузера добавьте `?token=<API_TOKEN>`:
-   `http://<IP_ВАШЕГО_HA>:8199/auth?token=<API_TOKEN>`.
-3. Настройте имена: `http://<IP_ВАШЕГО_HA>:8199/people` (при заданном `api_token` при первом
-   входе из браузера — `http://<IP_ВАШЕГО_HA>:8199/people?token=<API_TOKEN>`).
+2. Запустите и пройдите авторизацию LanTa: `http://<IP_ВАШЕГО_HA>:8199/auth`.
+   Если `api_token` не задан в настройках (и `allow_unauthenticated` выключен), при первом
+   старте токен автоматически создаётся в `/data/api_token` (права `0600`). Для входа из
+   браузера откройте нужную страницу с `?token=<API_TOKEN>`:
+   `http://<IP_ВАШЕГО_HA>:8199/people?token=<API_TOKEN>` — установится подписанная cookie.
+   Для скриптов/go2rtc используйте `Authorization: Bearer <API_TOKEN>` или `X-API-Key`.
+3. Настройте имена: `http://<IP_ВАШЕГО_HA>:8199/people`.
 4. Устройство «Домофон LanTa» появится в интеграции **MQTT** автоматически.
 
 ## Документация
@@ -43,11 +45,15 @@
 - Архив событий хранится вне `/data` (см. `storage_mode`), база лиц и авторизация остаются строго в `/data`.
 - Часовой пояс событий — МСК (`UTC+3`).
 - Требуется запущенный MQTT-брокер (например, надстройка **Mosquitto**).
-- Опция `api_token` (по умолчанию пусто) при заданном значении защищает привилегированные
-  HTTP-эндпоинты (`/open_door`, `/guest_access`, `/dvr_clip`, `/people*`, `/archive*` и др.) заголовками
-  `Authorization: Bearer <token>` / `X-API-Key: <token>` или cookie `lanta_api_session` после
-  входа в браузере через `?token=<API_TOKEN>` (или `?api_token=...`); потоки `/ts/*`, `/stream/*`,
-  `/preview/*`, `/go2rtc.yaml` и `/health` остаются доступны для go2rtc.
+- Аутентификация HTTP включена по умолчанию: если `api_token` пуст и `allow_unauthenticated`
+  выключен, токен создаётся в `/data/api_token` (`0600`). Защищённые эндпоинты (`/open_door`,
+  `/guest_access`, `/dvr_clip`, `/people*`, `/archive*` и др.) требуют `Authorization: Bearer <token>`,
+  `X-API-Key: <token>` или cookie `lanta_api_session` после входа в браузере через
+  `?token=<API_TOKEN>` (или `?api_token=...`); потоки `/ts/*`, `/stream/*`, `/preview/*`,
+  `/go2rtc.yaml`, `/cameras` и `/health` остаются публичными для go2rtc. Явно отключить
+  проверку токена можно опцией `allow_unauthenticated: true` (небезопасно, для доверенной LAN).
+  Опция `insecure_media_tls: true` отключает проверку TLS только для потоков камер (по умолчанию
+  TLS проверяется), а `public_base_url` задаёт внешний адрес для ссылок `/go2rtc.yaml` и `/cameras`.
 
 ## Для разработки
 

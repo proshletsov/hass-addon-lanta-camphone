@@ -56,7 +56,8 @@ class LantaResolver(AbstractResolver):
 # HTTP-сессии и API
 # ---------------------------------------------------------------------------
 _api_session = None
-_stream_session = None
+_stream_session = None  # основная медиа-сессия (превью/лица/события) — TLS проверяется
+_media_session = None   # отдельная сессия для потоков (TLS ослабляется только insecure_media_tls)
 _api_resolver = None
 
 
@@ -80,17 +81,29 @@ async def api_sess() -> aiohttp.ClientSession:
 
 
 async def http_sess() -> aiohttp.ClientSession:
+    """Основная сессия для превью, фото лиц, событий и остальных медиа-ассетов."""
     global _stream_session
     if _stream_session is None or _stream_session.closed:
         _stream_session = aiohttp.ClientSession(
-            connector=aiohttp.TCPConnector(ssl=C.stream_ssl),
+            connector=aiohttp.TCPConnector(ssl=C.api_ssl),
             headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/130.0.0.0"},
         )
     return _stream_session
 
 
+async def media_sess() -> aiohttp.ClientSession:
+    """Отдельная сессия для потоков камер; ssl=C.stream_ssl (по умолчанию проверка TLS)."""
+    global _media_session
+    if _media_session is None or _media_session.closed:
+        _media_session = aiohttp.ClientSession(
+            connector=aiohttp.TCPConnector(ssl=C.stream_ssl),
+            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/130.0.0.0"},
+        )
+    return _media_session
+
+
 async def close_sessions():
-    for s in (_api_session, _stream_session):
+    for s in (_api_session, _stream_session, _media_session):
         if s and not s.closed:
             await s.close()
 
@@ -121,7 +134,13 @@ async def api_post(path: str, payload=None):
     except Exception as e:
         if _api_resolver is not None:
             _api_resolver.mark_failure()
-        log.error("api_post %s error: %s", path, e)
+        log.error(
+            "api_post %s error: %s: %s%s",
+            path,
+            type(e).__name__,
+            C.redact_url(str(e)),
+            C.tls_error_hint(e),
+        )
         return -1, {}
 
 

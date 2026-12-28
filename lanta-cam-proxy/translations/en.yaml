@@ -1,16 +1,61 @@
 configuration:
+  phone:
+    name: Phone
+    description: "LanTa account phone number (e.g. 79001234567). Can also be entered later on /auth."
+  bearer_token:
+    name: LanTa token
+    description: "Ready-to-use LanTa token (UUID without Bearer) if phone-call login is not used."
   api_token:
     name: API token (web endpoint protection)
-    description: "If set, privileged HTTP endpoints require Authorization: Bearer <token> or X-API-Key: <token>. Empty — disabled."
+    description: "If set, privileged HTTP endpoints require Authorization: Bearer <token> or X-API-Key: <token>. If empty and allow_unauthenticated is false, a token is generated in /data/api_token (0600)."
+  allow_unauthenticated:
+    name: Allow unauthenticated access
+    description: "true — disable API token protection for HTTP endpoints (insecure, trusted LAN only). Default false."
+  house_id:
+    name: House ID
+    description: "House ID (comma-separated list allowed). Leave empty for auto-detection."
+  flat_id:
+    name: Flat ID
+    description: "Flat ID. Leave empty for auto-detection."
+  refresh_interval:
+    name: Camera refresh interval (sec)
+    description: "How often to refresh camera URLs and tokens, in seconds."
+  plog_poll_interval:
+    name: Event poll interval (sec)
+    description: "How often to poll the intercom event log, in seconds."
+  dedup_window:
+    name: Deduplication window (sec)
+    description: "Window for grouping a single passage (yard → entrance → lift), in seconds."
+  mqtt_host:
+    name: MQTT host
+    description: "MQTT broker address. Empty — obtained automatically from Supervisor."
+  mqtt_port:
+    name: MQTT port
+    description: "MQTT broker port (default 1883)."
+  mqtt_user:
+    name: MQTT username
+    description: "MQTT username (if required by the broker)."
+  mqtt_pass:
+    name: MQTT password
+    description: "MQTT user password."
   archive_enabled:
     name: Save event photos and logs
-    description: Enable archiving of intercom event photos and logs.
+    description: "Enable archiving of intercom event photos and logs."
+  auto_save_dvr_clip:
+    name: Auto-save DVR clips
+    description: "Automatically save a 15-second MP4 clip from the cloud DVR for intercom events."
   storage_mode:
     name: Archive storage
     description: "local — /media/lanta, external — the path from «External storage path»."
   external_storage_path:
     name: External storage path
-    description: Path to a mounted SMB share (e.g. /media/Lanta_Archive).
+    description: "Path to a mounted SMB share (e.g. /media/Lanta_Archive)."
   archive_retention_days:
     name: Retention (days)
-    description: Delete archived photos older than N days. 0 — keep forever.
+    description: "Delete archived photos and videos older than N days. 0 — keep forever."
+  insecure_media_tls:
+    name: Disable TLS verification for media
+    description: "true — disable TLS certificate verification for camera streams (CERT_NONE). Default false — TLS is verified."
+  public_base_url:
+    name: Public base URL
+    description: "Optional external address like https://host[:port] for links in /go2rtc.yaml and /cameras. If empty or invalid, the validated Host header is used."

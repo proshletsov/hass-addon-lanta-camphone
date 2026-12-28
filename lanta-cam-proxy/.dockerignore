@@ -1,0 +1,8 @@
+# Локальные бэкапы и кэш Python не должны попадать в Docker-контекст
+*.bak_*
+**/*.bak_*
+__pycache__/
+**/__pycache__/
+*.pyc
+**/*.pyc
+.pytest_cache/
