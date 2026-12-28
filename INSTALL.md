@@ -1,7 +1,7 @@
-# Lanta Camera Proxy v2.9.1 — Установка и настройка
+# Lanta Camera Proxy v2.10.0 — Установка и настройка
 
 Надстройка Home Assistant для камер и домофонов провайдера **ЛанТа** (`mobile.lanta-net.ru`).
-Версия **2.9.1** — security-релиз по аудиту: авторизация HTTP по умолчанию (автогенерация
+Версия **2.10.0** — low-priority аудит-релиз: мутирующие GET переведены на POST (`allow_legacy_mutating_get`), убран шум WARNING fallback-хранилища, почищен `proxy.py`, добавлен пример MQTT ACL для Mosquitto. Версия **2.9.1** — security-релиз по аудиту: авторизация HTTP по умолчанию (автогенерация
 `/data/api_token` с правами `0600` или `allow_unauthenticated`), раздельные TLS-сессии
 (`insecure_media_tls`), `cam_token` убран из argv `ffmpeg`, таймауты/лимит/whitelist `/stream`,
 строгая валидация `Host` и `public_base_url`, `SUPERVISOR_TOKEN` через stdin, полные переводы.
@@ -16,7 +16,7 @@
 архив фото/логов, авто-сохранение 15-сек DVR-клипов и страница `/archive`.
 
 > Этот файл — краткое руководство по установке. Полное описание (все опции, эндпоинты,
-> архив, диагностика, история изменений 2.5.1 → 2.9.1) — в [DOCS.md](DOCS.md).
+> архив, диагностика, история изменений 2.5.1 → 2.10.0) — в [DOCS.md](DOCS.md).
 
 ---
 
@@ -38,6 +38,7 @@
 | `bearer_token` | str? | `""` | Готовый токен (UUID без `Bearer`), если не хотите вход по звонку. |
 | `api_token` | password? | `""` | Если задан — защищает привилегированные HTTP-эндпоинты (`Authorization: Bearer <token>` / `X-API-Key: <token>` / cookie после `?token=<API_TOKEN>`). Если пусто и `allow_unauthenticated` выключен, токен автоматически создаётся в `/data/api_token` (`0600`). |
 | `allow_unauthenticated` | bool | `false` | `true` — отключить проверку API-токена (небезопасно, только доверенная LAN). |
+| `allow_legacy_mutating_get` | bool | `true` | `true` — старые GET к мутирующим ручкам работают с `Deprecation: true` и предупреждением; `false` — `405` с `Allow: POST`. |
 | `house_id` | str? | `""` | ID дома (несколько через запятую). Оставьте пустым для автоопределения. |
 | `flat_id` | str? | `""` | ID квартиры. Оставьте пустым для автоопределения. |
 | `refresh_interval` | int | `5400` | Интервал обновления ссылок камер (сек). |
@@ -132,6 +133,24 @@
 Правка `configuration.yaml` **не требуется**. Если брокер перезапустится, надстройка
 автоматически переподключится и заново опубликует Discovery-конфиги.
 
+### 5.1 Пример ACL для Mosquitto
+
+Создайте отдельного пользователя для аддона (например `domophone`) и выдайте ему минимальные
+права только на топики своей квартиры и discovery-топики этого устройства (`<flat>` замените
+на фактический `flat_id`, например `27863`):
+
+```text
+# /etc/mosquitto/aclfile
+user domophone
+topic readwrite lanta/27863/#
+topic write homeassistant/lanta_intercom_27863/#
+```
+
+В конфигурации Mosquitto включите `allow_anonymous false`, задайте `password_file` и
+`acl_file /etc/mosquitto/aclfile`; в настройках аддона укажите `mqtt_user: domophone` и
+`mqtt_pass` для этого пользователя. Пользователю Home Assistant нужны права на чтение
+`homeassistant/#` и `lanta/27863/#` (и запись в `lanta/27863/.../set` для управления).
+
 ---
 
 ## 6. Пример: пуш-уведомление на iPhone с фото
@@ -194,8 +213,8 @@ actions:
 | `/people` | GET | Настройка имён (неопознанные лица / лица / ключи / телефоны). |
 | `/people/save` | POST | Сохранение имён, ручное добавление ключа/телефона. |
 | `/people/add_face` | POST | Добавление неопознанного лица в облачный FRS и привязка имени. |
-| `/people/hide_face` | GET | Скрыть неопознанное лицо (удалить из очереди). |
-| `/people/remove_face` | GET | Удалить ошибочно привязанное лицо из `people["faces"]` и локальный файл. |
+| `/people/hide_face` | POST (GET — legacy) | Скрыть неопознанное лицо (удалить из очереди). |
+| `/people/remove_face` | POST (GET — legacy) | Удалить ошибочно привязанное лицо из `people["faces"]` и локальный файл. |
 | `/face_img/{face_id}` | GET | Прокси/локальное фото лица из `/api/frs/listFaces`. |
 | `/unknown_img/{face_id}` | GET | Кадр неопознанного лица из очереди. |
 | `/cameras` | GET | JSON-список камер и ссылок на потоки. |
@@ -207,13 +226,13 @@ actions:
 | `/preview/{cam_id}` | GET | JPEG-скриншот камеры. |
 | `/door_events` | GET | Текущее состояние событий и настроек домофона. |
 | `/event_preview` | GET | JPEG последнего кадра события. |
-| `/open_door` | GET/POST | Открыть дверь (`dvor` / `lestnica` / `lift` / последняя). |
+| `/open_door` | POST (GET — legacy) | Открыть дверь (`dvor` / `lestnica` / `lift` / последняя). |
 | `/guest_access` | GET/POST | Статус/переключение автооткрытия: по умолчанию 1 час, `hours=3` — на 3 часа (POST проверяет фактический ответ сервера). |
 | `/archive` | GET | DVR-архив: ручная выгрузка + лента последних событий локального архива. |
 | `/archive/photo` | GET | Миниатюра из локального архива (защита от path traversal). |
 | `/archive/download` | POST | Скачать MP4-отрезок из DVR. |
 | `/archive/save` | POST | Сохранить MP4-отрезок в архив HA. |
-| `/dvr_clip` | GET | Прямая выгрузка клипа: `cam`, `start`, `duration`, `save_archive`. |
+| `/dvr_clip` | POST (GET — legacy) | Прямая выгрузка клипа: `cam`, `start`, `duration`, `save_archive`. |
 | `/refresh` | POST | Принудительное обновление камер. |
 | `/debug_api` | GET | Диагностика API (`houseId`, `flatId`). |
 
@@ -227,7 +246,9 @@ actions:
 > cookie (30 дней) с редиректом без токена в URL. Для мутирующих POST с cookie проверяется
 > совпадение `Origin`/`Referer` с `Host`. `/ts/*`, `/stream/*`, `/preview/*`,
 > `/go2rtc.yaml` и `/health` остаются публичными для go2rtc; невалидный `Host` для `/go2rtc.yaml`
-> и `/cameras` отклоняется с HTTP 400 (или задайте `public_base_url`).
+> и `/cameras` отклоняется с HTTP 400 (или задайте `public_base_url`). Мутирующие ручки
+> `/open_door`, `/people/hide_face`, `/people/remove_face`, `/dvr_clip` принимают `POST`;
+> legacy `GET` управляется опцией `allow_legacy_mutating_get` (default `true`).
 
 ---
 

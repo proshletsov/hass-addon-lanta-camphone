@@ -11,6 +11,9 @@ configuration:
   allow_unauthenticated:
     name: Allow unauthenticated access
     description: "true — disable API token protection for HTTP endpoints (insecure, trusted LAN only). Default false."
+  allow_legacy_mutating_get:
+    name: Allow legacy mutating GET
+    description: "true (default) — legacy GET requests to state-changing endpoints still work with Deprecation: true header and one log warning. false — such GET returns 405 with Allow: POST."
   house_id:
     name: House ID
     description: "House ID (comma-separated list allowed). Leave empty for auto-detection."

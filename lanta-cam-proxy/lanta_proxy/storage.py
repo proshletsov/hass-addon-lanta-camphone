@@ -223,15 +223,33 @@ def _append_jsonl(path: str, entry: dict):
 # ---------------------------------------------------------------------------
 # Архив фото/видео/логов событий
 # ---------------------------------------------------------------------------
+_archive_fallback_active = None  # None — ещё не определяли, True — fallback, False — основное
+
+
 def _archive_base() -> str:
+    global _archive_fallback_active
     if C.STORAGE_MODE == "external" and C.EXTERNAL_STORAGE_PATH:
         p = C.EXTERNAL_STORAGE_PATH
         try:
-            if os.path.ismount(p) or (os.path.isdir(p) and os.access(p, os.W_OK)):
-                return p
+            available = os.path.ismount(p) or (os.path.isdir(p) and os.access(p, os.W_OK))
         except Exception:
-            pass
-        log.warning("external storage %s недоступен — fallback на /media/lanta", p)
+            available = False
+        if available:
+            if _archive_fallback_active is True:
+                log.info("external storage %s снова доступен — возврат с fallback /media/lanta", p)
+            elif _archive_fallback_active is False:
+                log.debug("external storage %s доступен (основное хранилище)", p)
+            _archive_fallback_active = False
+            return p
+        if _archive_fallback_active is not True:
+            log.warning("external storage %s недоступен — fallback на /media/lanta", p)
+            _archive_fallback_active = True
+        else:
+            log.debug("external storage %s недоступен — fallback на /media/lanta", p)
+        return "/media/lanta"
+    if _archive_fallback_active is True:
+        log.info("возврат к основному хранилищу /media/lanta")
+    _archive_fallback_active = False
     return "/media/lanta"
 
 

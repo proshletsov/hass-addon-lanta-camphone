@@ -22,6 +22,16 @@ from . import storage
 from .config import log
 
 
+# Мутирующие ручки, исторически доступные по GET.
+MUTATING_GET_PATHS = frozenset((
+    "/open_door",
+    "/people/hide_face",
+    "/people/remove_face",
+    "/dvr_clip",
+))
+_legacy_get_warned_routes = set()
+
+
 # ---------------------------------------------------------------------------
 # Middleware: авторизация API и защита cookie-сессий от CSRF
 # ---------------------------------------------------------------------------
@@ -68,10 +78,31 @@ async def security_middleware(request, handler):
                             status=403,
                         )
                     )
+    legacy_mutating_get = (
+        request.method == "GET" and request.path in MUTATING_GET_PATHS
+    )
+    if legacy_mutating_get and not C.ALLOW_LEGACY_MUTATING_GET:
+        return C._add_security_headers(
+            web.Response(
+                status=405,
+                text="Method Not Allowed",
+                headers={"Allow": "POST"},
+            )
+        )
+    if legacy_mutating_get and request.path not in _legacy_get_warned_routes:
+        _legacy_get_warned_routes.add(request.path)
+        log.warning(
+            "Deprecated mutating GET %s; use POST instead (allow_legacy_mutating_get=true)",
+            request.path,
+        )
     try:
         resp = await handler(request)
     except web.HTTPException as ex:
+        if legacy_mutating_get:
+            ex.headers["Deprecation"] = "true"
         raise C._add_security_headers(ex)
+    if legacy_mutating_get:
+        resp.headers["Deprecation"] = "true"
     return C._add_security_headers(resp)
 
 
@@ -117,6 +148,32 @@ async def _read_input(request):
         return dict(await request.post())
     except Exception:
         raise web.HTTPBadRequest(text="invalid form data")
+
+
+def _param_str(value) -> str:
+    if isinstance(value, (list, tuple)):
+        value = value[0] if value else ""
+    return "" if value is None else str(value).strip()
+
+
+async def _read_request_params(request) -> dict:
+    """Параметры GET/POST: query + form/JSON body (body имеет приоритет)."""
+    if request.method == "GET":
+        return {k: _param_str(v) for k, v in request.query.items()}
+    data = {}
+    if request.can_read_body:
+        if "json" in (request.content_type or ""):
+            body = await _read_input(request)
+        else:
+            try:
+                body = await request.post()
+            except Exception:
+                raise web.HTTPBadRequest(text="invalid form data")
+        for k, v in body.items():
+            data[k] = _param_str(v)
+    for k, v in request.query.items():
+        data.setdefault(k, _param_str(v))
+    return data
 
 
 async def auth_req(request):
@@ -304,7 +361,7 @@ async def people_page(request):
             parts.append(f'<input type="hidden" name="uuid" value="{C.esc(uf_uuid)}">')
             parts.append('<input name="name" placeholder="Имя человека"> ')
             parts.append('<button type="submit">Добавить</button> ')
-            parts.append(f'<a href="/people/hide_face?face_id={C.esc(fid)}" style="color:#888;text-decoration:none">Скрыть</a>')
+            parts.append('<button type="submit" formaction="/people/hide_face" formmethod="post" style="background:none;border:0;padding:0;color:#888;cursor:pointer;text-decoration:underline">Скрыть</button>')
             parts.append('</form>')
             parts.append('</div>')
     else:
@@ -325,7 +382,7 @@ async def people_page(request):
                 parts.append('<td><span style="display:inline-block;width:72px;height:72px;background:#eee;text-align:center;line-height:72px;color:#888">Нет фото</span></td>')
             parts.append(f'<td>faceId<br><small>{C.esc(fid)}</small></td>')
             parts.append(f'<td><input name="face_{C.esc(fid)}" value="{C.esc(name)}" placeholder="Имя"></td>')
-            parts.append(f'<td><a href="/people/remove_face?face_id={C.esc(fid)}" style="color:#c00;text-decoration:none">Удалить</a></td>')
+            parts.append(f'<td><button type="submit" formaction="/people/remove_face" formmethod="post" name="face_id" value="{C.esc(fid)}" style="background:none;border:0;padding:0;color:#c00;cursor:pointer;text-decoration:underline">Удалить</button></td>')
             parts.append('</tr>')
         parts.append('</table>')
     else:
@@ -535,7 +592,8 @@ async def people_add_face(request):
 
 
 async def people_hide_face(request):
-    fid = request.query.get("face_id", "")
+    params = await _read_request_params(request)
+    fid = params.get("face_id", "")
     if fid and not C._valid_face_id(fid):
         return web.Response(status=400, text="bad face id")
     if fid:
@@ -552,7 +610,8 @@ async def people_hide_face(request):
 
 async def people_remove_face(request):
     """Удаляет ошибочно привязанное имя лица из people['faces'] и локальный файл."""
-    fid = request.query.get("face_id", "")
+    params = await _read_request_params(request)
+    fid = params.get("face_id", "")
     if fid and not C._valid_face_id(fid):
         return web.Response(status=400, text="bad face id")
     if fid:
@@ -640,7 +699,15 @@ async def archive_page(request):
             parts.append(f'<small>{C.esc(door)} · {C.esc(who)}</small>')
             parts.append('</div>')
             if cam_id is not None and ts is not None:
-                parts.append(f'<a href="/dvr_clip?cam={int(cam_id)}&start={ts - 4}&duration=15&save_archive=1" style="white-space:nowrap">Клип 15с</a>')
+                parts.append(
+                    '<form method="post" action="/dvr_clip" style="display:inline">'
+                    f'<input type="hidden" name="cam" value="{int(cam_id)}">'
+                    f'<input type="hidden" name="start" value="{ts - 4}">'
+                    '<input type="hidden" name="duration" value="15">'
+                    '<input type="hidden" name="save_archive" value="1">'
+                    '<button type="submit" style="background:none;border:0;padding:0;color:#06c;cursor:pointer;text-decoration:underline;white-space:nowrap">Клип 15с</button>'
+                    '</form>'
+                )
             parts.append('</div>')
     else:
         parts.append('<p><i>Записей в локальном архиве пока нет.</i></p>')
@@ -709,10 +776,11 @@ async def archive_save(request):
 
 
 async def dvr_clip(request):
-    cam_id = C._parse_int(request.query.get("cam", "0") or 0, "cam", default=0)
-    start = C._parse_int(request.query.get("start", "0") or 0, "start", default=0)
-    duration = C._parse_int(request.query.get("duration", "15") or 15, "duration", default=15)
-    save_archive = request.query.get("save_archive", "0") == "1"
+    params = await _read_request_params(request)
+    cam_id = C._parse_int(params.get("cam", "0") or 0, "cam", default=0)
+    start = C._parse_int(params.get("start", "0") or 0, "start", default=0)
+    duration = C._parse_int(params.get("duration", "15") or 15, "duration", default=15)
+    save_archive = str(params.get("save_archive", "0")) == "1"
     duration = max(1, min(600, duration))
     if cam_id <= 0 or start <= 0:
         return web.Response(status=400, text="bad params")
@@ -837,12 +905,15 @@ def build_routes():
         web.get("/unknown_img/{face_id}", unknown_img),
         web.post("/people/add_face", people_add_face),
         web.get("/people/hide_face", people_hide_face),
+        web.post("/people/hide_face", people_hide_face),
         web.get("/people/remove_face", people_remove_face),
+        web.post("/people/remove_face", people_remove_face),
         web.get("/archive", archive_page),
         web.get("/archive/photo", archive_photo),
         web.post("/archive/download", archive_download),
         web.post("/archive/save", archive_save),
         web.get("/dvr_clip", dvr_clip),
+        web.post("/dvr_clip", dvr_clip),
         web.get("/open_door", open_door_http),
         web.post("/open_door", open_door_http),
         web.get("/door_events", door_events),

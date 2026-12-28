@@ -1,15 +1,22 @@
-# Lanta Camera Proxy — Документация (v2.9.1)
+# Lanta Camera Proxy — Документация (v2.10.0)
 
 Прокси-сервер для камер видеонаблюдения и домофонов провайдера **ЛанТа** (`mobile.lanta-net.ru`) с авторизацией по звонку или токену.
 
 Начиная с **2.5.1** поддерживается интеграция домофона через **MQTT Auto-Discovery**: устройство
 «Домофон LanTa» появляется в Home Assistant автоматически, без правки `configuration.yaml`.
 
-Версия **2.9.1** — security-релиз по аудиту: авторизация HTTP по умолчанию (автогенерация `/data/api_token` с правами `0600` или явная опция `allow_unauthenticated`), раздельные TLS-сессии (`insecure_media_tls`), loopback-прокси для `ffmpeg` без `cam_token` в argv, таймауты/лимит/whitelist `/stream`, валидация `Host` и `public_base_url`, `SUPERVISOR_TOKEN` через stdin, полные переводы. Версия **2.9.0** — архитектурный рефакторинг: монолит `proxy.py` разбит на пакет `lanta_proxy/` (`config`, `state`, `storage`, `lanta_api`, `media`, `events`, `mqtt_bridge`, `web`) с тонким оркестратором `proxy.py` и полной обратной совместимостью реэкспортов. Версия **2.8.0** — стабильность событий и эксплуатации: persistent watermark `plog`, семафор и изоляция окружения `ffmpeg`, подписанная сессионная cookie с проверкой `Origin`/`Referer`, `build.yaml`, pytest-тесты и обновлённый smoke. Версия **2.7.7** — патч безопасности: эндпоинт `/dvr_clip` добавлен в список защищаемых; версия **2.7.6** — багфикс-релиз: устойчивые MQTT-реконнекты, безопасная валидация веб-эндпоинтов и файлов, опциональный `api_token`, атомарные записи состояния и исправления `plog`/фоновых задач. Ниже в разделе «Что нового» — полный список изменений от 2.5.1 до 2.9.1.
+Версия **2.10.0** — low-priority аудит-релиз: мутирующие GET переведены на POST (совместимость через `allow_legacy_mutating_get`), убран шум WARNING fallback-хранилища, почищен мёртвый compat-слой `proxy.py`, добавлен пример MQTT ACL для Mosquitto. Версия **2.9.1** — security-релиз по аудиту: авторизация HTTP по умолчанию (автогенерация `/data/api_token` с правами `0600` или явная опция `allow_unauthenticated`), раздельные TLS-сессии (`insecure_media_tls`), loopback-прокси для `ffmpeg` без `cam_token` в argv, таймауты/лимит/whitelist `/stream`, валидация `Host` и `public_base_url`, `SUPERVISOR_TOKEN` через stdin, полные переводы. Версия **2.9.0** — архитектурный рефакторинг: монолит `proxy.py` разбит на пакет `lanta_proxy/` (`config`, `state`, `storage`, `lanta_api`, `media`, `events`, `mqtt_bridge`, `web`) с тонким оркестратором `proxy.py` и полной обратной совместимостью реэкспортов. Версия **2.8.0** — стабильность событий и эксплуатации: persistent watermark `plog`, семафор и изоляция окружения `ffmpeg`, подписанная сессионная cookie с проверкой `Origin`/`Referer`, `build.yaml`, pytest-тесты и обновлённый smoke. Версия **2.7.7** — патч безопасности: эндпоинт `/dvr_clip` добавлен в список защищаемых; версия **2.7.6** — багфикс-релиз: устойчивые MQTT-реконнекты, безопасная валидация веб-эндпоинтов и файлов, опциональный `api_token`, атомарные записи состояния и исправления `plog`/фоновых задач. Ниже в разделе «Что нового» — полный список изменений от 2.5.1 до 2.10.0.
 
 ---
 
-## 0. Что нового (2.5.1 → 2.9.1)
+## 0. Что нового (2.5.1 → 2.10.0)
+
+**2.10.0**
+- Мутирующие ручки переведены на `POST` как основной метод: `/open_door`, `/people/hide_face`, `/people/remove_face`, `/dvr_clip`. Встроенные страницы `/people` и `/archive` отправляют действия формами `POST`.
+- Опция `allow_legacy_mutating_get` (`true` по умолчанию): старый `GET` работает с заголовком `Deprecation: true` и одним `WARNING` на маршрут за запуск; при `false` возвращает `405` с `Allow: POST`.
+- `storage._archive_base()` пишет `WARNING` только при переходе в fallback, `INFO` — при возврате на основное хранилище, повторные проверки — на уровне `DEBUG`.
+- В `proxy.py` удалены неиспользуемые реэкспорты и дублирующие compat-записи; сохранены все реально используемые импорты и точка входа.
+- Добавлен раздел с примером MQTT ACL для Mosquitto.
 
 **2.9.1**
 - Авторизация HTTP по умолчанию: если `api_token` пуст и `allow_unauthenticated` выключен, при старте токен загружается из `/data/api_token` или генерируется (`secrets.token_urlsafe(32)`) и атомарно сохраняется с правами `0600`; в лог пишется только путь. При `allow_unauthenticated: true` проверка токена отключается с одним предупреждением в логе.
@@ -112,6 +119,7 @@
 | `bearer_token` | str? | `""` | Готовый токен (UUID без `Bearer`), если не хотите вход по звонку. |
 | `api_token` | password? | `""` | Если задан, привилегированные HTTP-эндпоинты требуют `Authorization: Bearer <token>` или `X-API-Key: <token>`; вход в браузере через `?token=<API_TOKEN>` (или `?api_token=...`) устанавливает подписанную HttpOnly SameSite=Strict cookie `lanta_api_session` (30 дней). Если пусто и `allow_unauthenticated` выключен, токен автоматически создаётся в `/data/api_token` (`0600`). |
 | `allow_unauthenticated` | bool | `false` | `true` — отключить проверку API-токена (небезопасно, только для доверенной LAN); в лог пишется одно предупреждение. |
+| `allow_legacy_mutating_get` | bool | `true` | `true` — старые `GET` к мутирующим ручкам работают с `Deprecation: true` и одним `WARNING` на маршрут; `false` — `405 Method Not Allowed` с `Allow: POST`. |
 | `house_id` | str? | `""` | ID дома (несколько через запятую). Оставьте пустым для автоопределения. |
 | `flat_id` | str? | `""` | ID квартиры. Оставьте пустым для автоопределения. |
 | `refresh_interval` | int | `5400` | Интервал обновления ссылок камер (сек). |
@@ -216,6 +224,24 @@
 Правка `configuration.yaml` **не требуется**. Если брокер перезапустится, надстройка
 автоматически переподключится и заново опубликует Discovery-конфиги.
 
+### 5.1 Пример ACL для Mosquitto
+
+Создайте отдельного пользователя для аддона (например `domophone`) и выдайте ему минимальные
+права только на топики своей квартиры и discovery-топики этого устройства (`<flat>` замените
+на фактический `flat_id`, например `27863`):
+
+```text
+# /etc/mosquitto/aclfile
+user domophone
+topic readwrite lanta/27863/#
+topic write homeassistant/lanta_intercom_27863/#
+```
+
+В конфигурации Mosquitto включите `allow_anonymous false`, задайте `password_file` и
+`acl_file /etc/mosquitto/aclfile`; в настройках аддона укажите `mqtt_user: domophone` и
+`mqtt_pass` для этого пользователя. Пользователю Home Assistant нужны права на чтение
+`homeassistant/#` и `lanta/27863/#` (и запись в `lanta/27863/.../set` для управления).
+
 ---
 
 ## 6. Пример: пуш-уведомление на iPhone с фото
@@ -289,8 +315,8 @@ Assistant. Прямой HLS-прокси `/stream/{cam_id}/index.m3u8` сохр�
 | `/people` | GET | Настройка имён (неопознанные лица / лица / ключи / телефоны). |
 | `/people/save` | POST | Сохранение имён, ручное добавление ключа/телефона. |
 | `/people/add_face` | POST | Добавление неопознанного лица в облачный FRS и привязка имени. |
-| `/people/hide_face` | GET | Скрыть неопознанное лицо (удалить из очереди). |
-| `/people/remove_face` | GET | Удалить ошибочно привязанное лицо из `people["faces"]` и локальный файл. |
+| `/people/hide_face` | POST (GET — legacy) | Скрыть неопознанное лицо (удалить из очереди). |
+| `/people/remove_face` | POST (GET — legacy) | Удалить ошибочно привязанное лицо из `people["faces"]` и локальный файл. |
 | `/face_img/{face_id}` | GET | Прокси/локальное фото лица из `/api/frs/listFaces`. |
 | `/unknown_img/{face_id}` | GET | Кадр неопознанного лица из очереди. |
 | `/cameras` | GET | JSON-список камер и ссылок на потоки. |
@@ -302,13 +328,13 @@ Assistant. Прямой HLS-прокси `/stream/{cam_id}/index.m3u8` сохр�
 | `/preview/{cam_id}` | GET | JPEG-скриншот камеры. |
 | `/door_events` | GET | Текущее состояние событий и настроек домофона. |
 | `/event_preview` | GET | JPEG последнего кадра события. |
-| `/open_door` | GET/POST | Открыть дверь (`dvor` / `lestnica` / `lift` / последняя). |
+| `/open_door` | POST (GET — legacy) | Открыть дверь (`dvor` / `lestnica` / `lift` / последняя). |
 | `/guest_access` | GET/POST | Статус/переключение автооткрытия: по умолчанию 1 час, `hours=3` — на 3 часа (POST проверяет фактический ответ сервера). |
 | `/archive` | GET | DVR-архив: ручная выгрузка + лента последних событий локального архива. |
 | `/archive/photo` | GET | Миниатюра из локального архива (защита от path traversal). |
 | `/archive/download` | POST | Скачать MP4-отрезок из DVR. |
 | `/archive/save` | POST | Сохранить MP4-отрезок в архив HA. |
-| `/dvr_clip` | GET | Прямая выгрузка клипа: `cam`, `start`, `duration`, `save_archive`. |
+| `/dvr_clip` | POST (GET — legacy) | Прямая выгрузка клипа: `cam`, `start`, `duration`, `save_archive`. |
 | `/refresh` | POST | Принудительное обновление камер. |
 | `/debug_api` | GET | Диагностика API (`houseId`, `flatId`). |
 
@@ -324,6 +350,10 @@ Assistant. Прямой HLS-прокси `/stream/{cam_id}/index.m3u8` сохр�
 > `/go2rtc.yaml`, `/health` (а также `/`, `/cameras`, `/auth` GET).
 > Для `/go2rtc.yaml` и `/cameras` базовый URL берётся из `public_base_url` (если валиден) или
 > из строго проверенного заголовка `Host`; невалидный `Host` → HTTP 400.
+> Мутирующие ручки `/open_door`, `/people/hide_face`, `/people/remove_face`, `/dvr_clip`
+> принимают `POST` как основной метод; при `allow_legacy_mutating_get: true` (default) их
+> `GET`-варианты работают с заголовком `Deprecation: true` и одним предупреждением в лог на
+> маршрут, при `false` возвращают `405` с `Allow: POST`.
 
 ---
 
