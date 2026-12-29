@@ -31,6 +31,28 @@ MUTATING_GET_PATHS = frozenset((
 ))
 _legacy_get_warned_routes = set()
 
+ARCHIVE_EVENT_TYPES = (
+    ("1", "Пропущенный звонок в домофон"),
+    ("2", "Звонок в домофон"),
+    ("3", "Открывание ключом"),
+    ("4", "Открытие из приложения"),
+    ("5", "Открывание по лицу"),
+    ("6", "Открывание по коду"),
+    ("7", "Открытие ворот звонком"),
+)
+_ARCHIVE_EVENT_CODES = frozenset(code for code, _ in ARCHIVE_EVENT_TYPES)
+_ARCHIVE_DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _valid_archive_day(value) -> bool:
+    if not isinstance(value, str) or not _ARCHIVE_DAY_RE.fullmatch(value):
+        return False
+    try:
+        datetime.strptime(value, "%Y-%m-%d")
+    except ValueError:
+        return False
+    return True
+
 
 # ---------------------------------------------------------------------------
 # Middleware: авторизация API и защита cookie-сессий от CSRF
@@ -677,6 +699,53 @@ async def archive_page(request):
         '<button type="submit" formaction="/archive/save">Сохранить в архив HA</button>',
         '</form>',
     ]
+
+    # Необязательный блок: дни с событиями LanTa и фильтр типа события.
+    selected_day = _param_str(request.query.get("day", ""))
+    if not _valid_archive_day(selected_day):
+        selected_day = ""
+    selected_events = _param_str(request.query.get("events", ""))
+    if selected_events not in _ARCHIVE_EVENT_CODES:
+        selected_events = ""
+
+    days = []
+    try:
+        flat_id = await lanta_api.get_flat_id_cached()
+        if flat_id:
+            fetched_days = await lanta_api.fetch_plog_days(flat_id, events=selected_events or None)
+            if isinstance(fetched_days, list):
+                seen_days = set()
+                for item in fetched_days:
+                    if not isinstance(item, dict):
+                        continue
+                    day = item.get("day")
+                    if not _valid_archive_day(day) or day in seen_days:
+                        continue
+                    seen_days.add(day)
+                    days.append(day)
+                days.sort(reverse=True)
+    except Exception as e:
+        log.debug("archive plogDays unavailable: %s", type(e).__name__)
+        days = []
+
+    if days:
+        day_options = ['<option value="">Все дни</option>']
+        for day in days:
+            sel = " selected" if day == selected_day else ""
+            day_options.append(f'<option value="{C.esc(day)}"{sel}>{C.esc(day)}</option>')
+        event_options = ['<option value="">Все типы</option>']
+        for code, label in ARCHIVE_EVENT_TYPES:
+            sel = " selected" if code == selected_events else ""
+            event_options.append(f'<option value="{code}"{sel}>{C.esc(label)}</option>')
+        parts.extend([
+            '<h4>События домофона по дням</h4>',
+            '<form method="get" action="/archive" style="margin-bottom:16px">',
+            'День: <select name="day">' + "".join(day_options) + '</select> ',
+            'Тип события: <select name="events">' + "".join(event_options) + '</select> ',
+            '<button type="submit">Показать</button>',
+            '</form>',
+        ])
+
     # Лента последних событий локального архива
     parts.append('<h4>Последние события из локального архива</h4>')
     recent = await asyncio.to_thread(storage._load_archive_recent_sync, 40)

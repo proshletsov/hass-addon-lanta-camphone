@@ -64,6 +64,7 @@ from lanta_proxy.storage import (  # noqa: E402,F401
 from lanta_proxy.lanta_api import (  # noqa: E402,F401
     api_post,
     fetch_plog,
+    fetch_plog_days,
     get_flat_id_cached,
     open_door,
 )
@@ -125,7 +126,7 @@ for _mod, _names in (
         "local_face_path", "save_plog_watermark",
     )),
     (_lanta_api, (
-        "api_post", "fetch_plog", "get_flat_id_cached", "open_door",
+        "api_post", "fetch_plog", "fetch_plog_days", "get_flat_id_cached", "open_door",
     )),
     (_media, (
         "FFMPEG_BG_SEM", "_TempFileResponse", "_ffmpeg_env", "proxy_stream",

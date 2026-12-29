@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import re
 import socket
 import time
 from datetime import datetime, timedelta
@@ -147,6 +148,8 @@ async def api_post(path: str, payload=None):
 async def _get_flat_id() -> str:
     if C.FLAT_CFG:
         return C.FLAT_CFG
+    if not str(S.auth.get("token") or "").strip():
+        return ""
     for ep in ("/api/address/getSettingsList", "/api/address/getAddressList"):
         st, d = await api_post(ep, None)
         if st == 200 and isinstance(d, dict) and isinstance(d.get("data"), list):
@@ -258,6 +261,58 @@ async def bg_loop():
         except Exception as e:
             log.error("bg_loop error: %s", e)
         await asyncio.sleep(C.REFRESH_INT)
+
+
+_PLOG_DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_PLOG_EVENT_TYPES = frozenset(("1", "2", "3", "4", "5", "6", "7"))
+
+
+def _valid_plog_day(value) -> bool:
+    if not isinstance(value, str) or not _PLOG_DAY_RE.fullmatch(value):
+        return False
+    try:
+        datetime.strptime(value, "%Y-%m-%d")
+    except ValueError:
+        return False
+    return True
+
+
+async def fetch_plog_days(flat_id, events=None):
+    """Возвращает дни с событиями домофона (POST /api/address/plogDays)."""
+    flat = "" if flat_id is None else str(flat_id).strip()
+    if not flat:
+        return []
+    payload = {"flatId": flat}
+    ev = "" if events is None else str(events).strip()
+    if ev in _PLOG_EVENT_TYPES:
+        payload["events"] = ev
+    try:
+        st, d = await api_post("/api/address/plogDays", payload)
+    except Exception as e:
+        log.warning("plogDays fetch error: %s", type(e).__name__)
+        return []
+    if st == 204:
+        log.debug("plogDays fetch: нет дней")
+        return []
+    if st != 200:
+        log.warning("plogDays fetch: неожиданный статус %s", st)
+        return []
+    arr = d.get("data") if isinstance(d, dict) else None
+    if not isinstance(arr, list):
+        log.warning("plogDays fetch: неожиданная структура ответа")
+        return []
+    out = []
+    seen = set()
+    for item in arr:
+        if not isinstance(item, dict):
+            continue
+        day = item.get("day")
+        if not _valid_plog_day(day) or day in seen:
+            continue
+        seen.add(day)
+        out.append(dict(item))
+    out.sort(key=lambda x: x["day"], reverse=True)
+    return out
 
 
 async def fetch_plog(flat: str, day: str):

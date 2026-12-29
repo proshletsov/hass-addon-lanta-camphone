@@ -15,7 +15,7 @@ MSK = timezone(timedelta(hours=3))
 
 
 def test_package_version_and_all_modules_import():
-    assert lanta_proxy.VERSION == "2.10.0"
+    assert lanta_proxy.VERSION == "2.11.0"
     assert proxy.VERSION == lanta_proxy.VERSION
     modules = [
         "config", "state", "storage", "lanta_api", "media",
@@ -178,7 +178,7 @@ def test_mqtt_discovery_payloads(monkeypatch):
     base = "homeassistant/sensor/lanta_intercom_flat-42/last_event/config"
     assert by_topic[base]["unique_id"] == "lanta_intercom_flat-42_last_event"
     assert by_topic[base]["state_topic"] == "lanta/flat-42/sensor/last_event/state"
-    assert by_topic[base]["device"]["model"] == "Domophone Proxy v2.10.0"
+    assert by_topic[base]["device"]["model"] == "Domophone Proxy v2.11.0"
     sw3 = by_topic["homeassistant/switch/lanta_intercom_flat-42/guest_access_3h/config"]
     assert sw3["object_id"] == "domofon_lanta_gostevoi_dostup_3_chasa"
     assert sw3["command_topic"] == "lanta/flat-42/switch/guest_access_3h/set"
