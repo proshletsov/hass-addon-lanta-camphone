@@ -63,6 +63,7 @@ async def _with_routes(routes, fn, monkeypatch, api_token=""):
 
 
 def test_dvr_clip_is_protected_and_public_endpoints_open(monkeypatch):
+    monkeypatch.setattr(proxy, "ALLOW_LEGACY_MUTATING_GET", True)
     assert "/dvr_clip" in proxy.PROTECTED_PATH_PREFIXES
     assert proxy._is_protected_path("/dvr_clip")
 
@@ -83,6 +84,7 @@ def test_dvr_clip_is_protected_and_public_endpoints_open(monkeypatch):
 
 
 def test_signed_cookie_login_and_origin_checks(monkeypatch):
+    monkeypatch.setattr(proxy, "ALLOW_LEGACY_MUTATING_GET", True)
     async def scenario(session, base):
         host = urllib.parse.urlsplit(base).netloc
         origin = f"http://{host}"
@@ -147,6 +149,7 @@ def test_signed_cookie_login_and_origin_checks(monkeypatch):
 # 1. Path traversal
 # ---------------------------------------------------------------------------
 def test_path_traversal_face_people_and_archive_photo(tmp_path, monkeypatch):
+    monkeypatch.setattr(proxy, "ALLOW_LEGACY_MUTATING_GET", True)
     archive = tmp_path / "archive"
     photos = archive / "photos" / "2026" / "12" / "25"
     photos.mkdir(parents=True)
@@ -440,6 +443,7 @@ def test_ffmpeg_subprocess_env_excludes_secrets(monkeypatch):
 # 7. Устойчивость к невалидному вводу (нет 500)
 # ---------------------------------------------------------------------------
 def test_invalid_input_returns_400_not_500(monkeypatch):
+    monkeypatch.setattr(proxy, "ALLOW_LEGACY_MUTATING_GET", True)
     monkeypatch.setattr(proxy, "flat_id_cache", "flat-1")
     routes = [
         web.post("/open_door", proxy.open_door_http),

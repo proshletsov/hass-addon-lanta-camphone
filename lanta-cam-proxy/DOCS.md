@@ -1,15 +1,19 @@
-# Lanta Camera Proxy — Документация (v2.11.0)
+# Lanta Camera Proxy — Документация (v2.12.0)
 
 Прокси-сервер для камер видеонаблюдения и домофонов провайдера **ЛанТа** (`mobile.lanta-net.ru`) с авторизацией по звонку или токену.
 
 Начиная с **2.5.1** поддерживается интеграция домофона через **MQTT Auto-Discovery**: устройство
 «Домофон LanTa» появляется в Home Assistant автоматически, без правки `configuration.yaml`.
 
-Версия **2.11.0** — компактный релиз: добавлены `fetch_plog_days` (`POST /api/address/plogDays`) и необязательный блок выбора дня/типа события на `/archive`; неподтверждённые эндпоинты (`cctv/ranges`, `recPrepare`/`recDownload`, `user/getPaymentsList`) не добавлялись. Версия **2.10.0** — low-priority аудит-релиз: мутирующие GET переведены на POST (совместимость через `allow_legacy_mutating_get`), убран шум WARNING fallback-хранилища, почищен мёртвый compat-слой `proxy.py`, добавлен пример MQTT ACL для Mosquitto. Версия **2.9.1** — security-релиз по аудиту: авторизация HTTP по умолчанию (автогенерация `/data/api_token` с правами `0600` или явная опция `allow_unauthenticated`), раздельные TLS-сессии (`insecure_media_tls`), loopback-прокси для `ffmpeg` без `cam_token` в argv, таймауты/лимит/whitelist `/stream`, валидация `Host` и `public_base_url`, `SUPERVISOR_TOKEN` через stdin, полные переводы. Версия **2.9.0** — архитектурный рефакторинг: монолит `proxy.py` разбит на пакет `lanta_proxy/` (`config`, `state`, `storage`, `lanta_api`, `media`, `events`, `mqtt_bridge`, `web`) с тонким оркестратором `proxy.py` и полной обратной совместимостью реэкспортов. Версия **2.8.0** — стабильность событий и эксплуатации: persistent watermark `plog`, семафор и изоляция окружения `ffmpeg`, подписанная сессионная cookie с проверкой `Origin`/`Referer`, `build.yaml`, pytest-тесты и обновлённый smoke. Версия **2.7.7** — патч безопасности: эндпоинт `/dvr_clip` добавлен в список защищаемых; версия **2.7.6** — багфикс-релиз: устойчивые MQTT-реконнекты, безопасная валидация веб-эндпоинтов и файлов, опциональный `api_token`, атомарные записи состояния и исправления `plog`/фоновых задач. Ниже в разделе «Что нового» — полный список изменений от 2.5.1 до 2.11.0.
+Версия **2.12.0** — значение по умолчанию `allow_legacy_mutating_get` изменено на `false`: старые `GET` на `/open_door`, `/people/hide_face`, `/people/remove_face`, `/dvr_clip` возвращают `405` с `Allow: POST` (без токена — `401`); явное `true` временно включает legacy `GET` с `Deprecation: true`. Версия **2.11.0** — компактный релиз: добавлены `fetch_plog_days` (`POST /api/address/plogDays`) и необязательный блок выбора дня/типа события на `/archive`; неподтверждённые эндпоинты (`cctv/ranges`, `recPrepare`/`recDownload`, `user/getPaymentsList`) не добавлялись. Версия **2.10.0** — low-priority аудит-релиз: мутирующие GET переведены на POST (совместимость через `allow_legacy_mutating_get`), убран шум WARNING fallback-хранилища, почищен мёртвый compat-слой `proxy.py`, добавлен пример MQTT ACL для Mosquitto. Версия **2.9.1** — security-релиз по аудиту: авторизация HTTP по умолчанию (автогенерация `/data/api_token` с правами `0600` или явная опция `allow_unauthenticated`), раздельные TLS-сессии (`insecure_media_tls`), loopback-прокси для `ffmpeg` без `cam_token` в argv, таймауты/лимит/whitelist `/stream`, валидация `Host` и `public_base_url`, `SUPERVISOR_TOKEN` через stdin, полные переводы. Версия **2.9.0** — архитектурный рефакторинг: монолит `proxy.py` разбит на пакет `lanta_proxy/` (`config`, `state`, `storage`, `lanta_api`, `media`, `events`, `mqtt_bridge`, `web`) с тонким оркестратором `proxy.py` и полной обратной совместимостью реэкспортов. Версия **2.8.0** — стабильность событий и эксплуатации: persistent watermark `plog`, семафор и изоляция окружения `ffmpeg`, подписанная сессионная cookie с проверкой `Origin`/`Referer`, `build.yaml`, pytest-тесты и обновлённый smoke. Версия **2.7.7** — патч безопасности: эндпоинт `/dvr_clip` добавлен в список защищаемых; версия **2.7.6** — багфикс-релиз: устойчивые MQTT-реконнекты, безопасная валидация веб-эндпоинтов и файлов, опциональный `api_token`, атомарные записи состояния и исправления `plog`/фоновых задач. Ниже в разделе «Что нового» — полный список изменений от 2.5.1 до 2.12.0.
 
 ---
 
-## 0. Что нового (2.5.1 → 2.11.0)
+## 0. Что нового (2.5.1 → 2.12.0)
+
+**2.12.0**
+- `allow_legacy_mutating_get`: значение по умолчанию изменено с `true` на `false`; без явной настройки старые `GET` на `/open_door`, `/people/hide_face`, `/people/remove_face`, `/dvr_clip` возвращают `405` с `Allow: POST` (без токена — `401`). Явное `true` временно включает legacy `GET` с `Deprecation: true` и однократным `WARNING`.
+- Тесты: добавлен `tests/test_release_2120.py`; обновлены проверки legacy-режима и версия 2.12.0.
 
 **2.11.0**
 - `lanta_api.fetch_plog_days(flat_id, events=None)` — read-only `POST /api/address/plogDays` по подтверждённой живой схеме: `{"flatId": "<id>"}` и опциональный `"events": "1".."7"`; строгая проверка `day` (`YYYY-MM-DD`), дедупликация по дню и сортировка по убыванию; `204`/пустой/невалидный ответ или ошибка API → `[]` без исключений и без логирования персональных данных.
@@ -18,7 +22,7 @@
 
 **2.10.0**
 - Мутирующие ручки переведены на `POST` как основной метод: `/open_door`, `/people/hide_face`, `/people/remove_face`, `/dvr_clip`. Встроенные страницы `/people` и `/archive` отправляют действия формами `POST`.
-- Опция `allow_legacy_mutating_get` (`true` по умолчанию): старый `GET` работает с заголовком `Deprecation: true` и одним `WARNING` на маршрут за запуск; при `false` возвращает `405` с `Allow: POST`.
+- Опция `allow_legacy_mutating_get` (в 2.10.0–2.11.0 — `true` по умолчанию; с 2.12.0 — `false`): старый `GET` работает с заголовком `Deprecation: true` и одним `WARNING` на маршрут за запуск; при `false` возвращает `405` с `Allow: POST`.
 - `storage._archive_base()` пишет `WARNING` только при переходе в fallback, `INFO` — при возврате на основное хранилище, повторные проверки — на уровне `DEBUG`.
 - В `proxy.py` удалены неиспользуемые реэкспорты и дублирующие compat-записи; сохранены все реально используемые импорты и точка входа.
 - Добавлен раздел с примером MQTT ACL для Mosquitto.
@@ -124,7 +128,7 @@
 | `bearer_token` | str? | `""` | Готовый токен (UUID без `Bearer`), если не хотите вход по звонку. |
 | `api_token` | password? | `""` | Если задан, привилегированные HTTP-эндпоинты требуют `Authorization: Bearer <token>` или `X-API-Key: <token>`; вход в браузере через `?token=<API_TOKEN>` (или `?api_token=...`) устанавливает подписанную HttpOnly SameSite=Strict cookie `lanta_api_session` (30 дней). Если пусто и `allow_unauthenticated` выключен, токен автоматически создаётся в `/data/api_token` (`0600`). |
 | `allow_unauthenticated` | bool | `false` | `true` — отключить проверку API-токена (небезопасно, только для доверенной LAN); в лог пишется одно предупреждение. |
-| `allow_legacy_mutating_get` | bool | `true` | `true` — старые `GET` к мутирующим ручкам работают с `Deprecation: true` и одним `WARNING` на маршрут; `false` — `405 Method Not Allowed` с `Allow: POST`. |
+| `allow_legacy_mutating_get` | bool | `false` | `false` (по умолчанию) — старые `GET` к мутирующим ручкам возвращают `405 Method Not Allowed` с `Allow: POST`; `true` — временно включить для старых клиентов: работают с `Deprecation: true` и одним `WARNING` на маршрут. |
 | `house_id` | str? | `""` | ID дома (несколько через запятую). Оставьте пустым для автоопределения. |
 | `flat_id` | str? | `""` | ID квартиры. Оставьте пустым для автоопределения. |
 | `refresh_interval` | int | `5400` | Интервал обновления ссылок камер (сек). |
@@ -356,9 +360,9 @@ Assistant. Прямой HLS-прокси `/stream/{cam_id}/index.m3u8` сохр�
 > Для `/go2rtc.yaml` и `/cameras` базовый URL берётся из `public_base_url` (если валиден) или
 > из строго проверенного заголовка `Host`; невалидный `Host` → HTTP 400.
 > Мутирующие ручки `/open_door`, `/people/hide_face`, `/people/remove_face`, `/dvr_clip`
-> принимают `POST` как основной метод; при `allow_legacy_mutating_get: true` (default) их
-> `GET`-варианты работают с заголовком `Deprecation: true` и одним предупреждением в лог на
-> маршрут, при `false` возвращают `405` с `Allow: POST`.
+> принимают `POST` как основной метод; по умолчанию (`allow_legacy_mutating_get: false`) их
+> `GET`-варианты возвращают `405` с `Allow: POST`; явное `true` временно включает старые
+> `GET` с заголовком `Deprecation: true` и одним предупреждением в лог на маршрут.
 
 ---
 

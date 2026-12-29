@@ -1,5 +1,5 @@
 name: "Lanta Camera Proxy"
-version: "2.11.0"
+version: "2.12.0"
 slug: "lanta-cam-proxy-local"
 description: "Прокси камер LanTa (mobile.lanta-net.ru) + домофон через MQTT Auto-Discovery + архив"
 arch:
@@ -18,7 +18,7 @@ options:
   bearer_token: ""
   api_token: ""
   allow_unauthenticated: false
-  allow_legacy_mutating_get: true
+  allow_legacy_mutating_get: false
   house_id: ""
   flat_id: ""
   refresh_interval: 5400

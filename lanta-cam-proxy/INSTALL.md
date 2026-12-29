@@ -1,7 +1,7 @@
-# Lanta Camera Proxy v2.11.0 — Установка и настройка
+# Lanta Camera Proxy v2.12.0 — Установка и настройка
 
 Надстройка Home Assistant для камер и домофонов провайдера **ЛанТа** (`mobile.lanta-net.ru`).
-Версия **2.11.0** — компактный релиз: `fetch_plog_days` (`POST /api/address/plogDays`) и необязательный блок выбора дня/типа события на `/archive`; неподтверждённые эндпоинты не добавлялись. Версия **2.10.0** — low-priority аудит-релиз: мутирующие GET переведены на POST (`allow_legacy_mutating_get`), убран шум WARNING fallback-хранилища, почищен `proxy.py`, добавлен пример MQTT ACL для Mosquitto. Версия **2.9.1** — security-релиз по аудиту: авторизация HTTP по умолчанию (автогенерация
+Версия **2.12.0** — значение по умолчанию `allow_legacy_mutating_get` изменено на `false`: старые `GET` на мутирующие ручки возвращают `405` с `Allow: POST` (без токена — `401`); явное `true` временно включает legacy `GET` с `Deprecation: true`. Версия **2.11.0** — компактный релиз: `fetch_plog_days` (`POST /api/address/plogDays`) и необязательный блок выбора дня/типа события на `/archive`; неподтверждённые эндпоинты не добавлялись. Версия **2.10.0** — low-priority аудит-релиз: мутирующие GET переведены на POST (`allow_legacy_mutating_get`), убран шум WARNING fallback-хранилища, почищен `proxy.py`, добавлен пример MQTT ACL для Mosquitto. Версия **2.9.1** — security-релиз по аудиту: авторизация HTTP по умолчанию (автогенерация
 `/data/api_token` с правами `0600` или `allow_unauthenticated`), раздельные TLS-сессии
 (`insecure_media_tls`), `cam_token` убран из argv `ffmpeg`, таймауты/лимит/whitelist `/stream`,
 строгая валидация `Host` и `public_base_url`, `SUPERVISOR_TOKEN` через stdin, полные переводы.
@@ -16,7 +16,7 @@
 архив фото/логов, авто-сохранение 15-сек DVR-клипов и страница `/archive`.
 
 > Этот файл — краткое руководство по установке. Полное описание (все опции, эндпоинты,
-> архив, диагностика, история изменений 2.5.1 → 2.11.0) — в [DOCS.md](DOCS.md).
+> архив, диагностика, история изменений 2.5.1 → 2.12.0) — в [DOCS.md](DOCS.md).
 
 ---
 
@@ -38,7 +38,7 @@
 | `bearer_token` | str? | `""` | Готовый токен (UUID без `Bearer`), если не хотите вход по звонку. |
 | `api_token` | password? | `""` | Если задан — защищает привилегированные HTTP-эндпоинты (`Authorization: Bearer <token>` / `X-API-Key: <token>` / cookie после `?token=<API_TOKEN>`). Если пусто и `allow_unauthenticated` выключен, токен автоматически создаётся в `/data/api_token` (`0600`). |
 | `allow_unauthenticated` | bool | `false` | `true` — отключить проверку API-токена (небезопасно, только доверенная LAN). |
-| `allow_legacy_mutating_get` | bool | `true` | `true` — старые GET к мутирующим ручкам работают с `Deprecation: true` и предупреждением; `false` — `405` с `Allow: POST`. |
+| `allow_legacy_mutating_get` | bool | `false` | `false` (по умолчанию) — старые GET к мутирующим ручкам возвращают `405` с `Allow: POST`; `true` — временно включить для старых клиентов: работают с `Deprecation: true` и предупреждением. |
 | `house_id` | str? | `""` | ID дома (несколько через запятую). Оставьте пустым для автоопределения. |
 | `flat_id` | str? | `""` | ID квартиры. Оставьте пустым для автоопределения. |
 | `refresh_interval` | int | `5400` | Интервал обновления ссылок камер (сек). |
@@ -248,7 +248,7 @@ actions:
 > `/go2rtc.yaml` и `/health` остаются публичными для go2rtc; невалидный `Host` для `/go2rtc.yaml`
 > и `/cameras` отклоняется с HTTP 400 (или задайте `public_base_url`). Мутирующие ручки
 > `/open_door`, `/people/hide_face`, `/people/remove_face`, `/dvr_clip` принимают `POST`;
-> legacy `GET` управляется опцией `allow_legacy_mutating_get` (default `true`).
+> legacy `GET` по умолчанию отключены (`allow_legacy_mutating_get: false`); явное `true` временно включает их для старых клиентов.
 
 ---
 

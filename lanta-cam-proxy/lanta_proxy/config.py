@@ -90,7 +90,7 @@ ARCHIVE_RETENTION_DAYS = int(_options.get("archive_retention_days", 90) or 0)
 ALLOW_UNAUTHENTICATED = _opt_bool(_options.get("allow_unauthenticated", False), False)
 INSECURE_MEDIA_TLS = _opt_bool(_options.get("insecure_media_tls", False), False)
 PUBLIC_BASE_URL = str(_options.get("public_base_url", "") or "").strip()
-ALLOW_LEGACY_MUTATING_GET = _opt_bool(_options.get("allow_legacy_mutating_get", True), True)
+ALLOW_LEGACY_MUTATING_GET = _opt_bool(_options.get("allow_legacy_mutating_get", False), False)
 
 
 def _make_media_ssl(insecure: bool):
